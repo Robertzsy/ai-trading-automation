@@ -79,10 +79,10 @@ window.__ModuleLoader__.load({
         setHidden(true);
         try { window.localStorage.setItem(DISMISS_KEY, '1'); } catch { /* private mode */ }
       };
-      const choose = text => {
+      const choose = async text => {
         setNote('');
         let sent = false;
-        try { sent = ask(text) === true; } catch { sent = false; }
+        try { sent = (await ask(text)) === true; } catch { sent = false; }
         if (sent) { hide(); return; }
         try { void navigator.clipboard?.writeText(text); } catch { /* clipboard blocked */ }
         setNote(c.copied);
@@ -104,7 +104,7 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'sessions', 'conversation'],
       apply(ctx) {
         ctx.effect(() => {
           if (document.getElementById(STYLE_ID)) return () => {};
@@ -116,25 +116,54 @@ window.__ModuleLoader__.load({
           return () => { tag.remove(); };
         }, 'ata onboarding styles');
 
-        // The conversation service is scope-addressed; a click is a user gesture
-        // inside the session's own slot, so the send resolves to that session.
-        const ask = text => {
-          try {
-            const conversation = ctx.conversation;
-            if (!conversation || typeof conversation.send !== 'function') return false;
-            const pending = conversation.send(text);
-            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
-            return true;
-          } catch {
-            return false;
-          }
+        // Composer submissions are session-addressed. `sessions.using` is the
+        // documented way to reach a Session's binding: its `ctx` is the scope the
+        // conversation input facade expects, so setDraft + submit behave exactly
+        // like typing the question and pressing Enter.
+        const fill = (scope, text) => {
+          const conversation = scope && typeof scope.get === 'function' ? scope.get('conversation') : ctx.conversation;
+          const input = conversation && conversation.input && typeof conversation.input.for === 'function'
+            ? conversation.input.for(scope)
+            : undefined;
+          if (!input || typeof input.setDraft !== 'function' || typeof input.submit !== 'function') return false;
+          input.setDraft(text);
+          input.submit('queue', 'click');
+          return true;
         };
+
+        const ask = (sessionId, text) => new Promise(resolve => {
+          let settled = false;
+          const done = ok => { if (!settled) { settled = true; resolve(ok === true); } };
+          const timer = setTimeout(() => done(false), 4000);
+          const finish = ok => { clearTimeout(timer); done(ok); };
+          try {
+            if (sessionId === undefined || sessionId === null) { finish(false); return; }
+            const sessions = ctx.sessions;
+            if (sessions && typeof sessions.using === 'function') {
+              Promise.resolve(sessions.using(sessionId, { source: 'onboarding' }, reference => {
+                const scope = reference && reference.binding ? reference.binding.ctx : undefined;
+                return finish(scope ? fill(scope, text) : false);
+              })).catch(() => finish(false));
+              return;
+            }
+            if (sessions && typeof sessions.scope === 'function') {
+              const scope = sessions.scope(sessionId);
+              finish(scope ? fill(scope, text) : false);
+              return;
+            }
+            finish(false);
+          } catch {
+            finish(false);
+          }
+        });
 
         ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
           name: 'conversation.input.dock',
           id: 'ata-onboarding',
           order: 40,
-        }, () => h(Onboarding, { ask })));
+        }, props => h(Onboarding, {
+          ask: text => ask(props && props.session ? props.session.sessionId : undefined, text),
+        })));
       },
     };
   },
