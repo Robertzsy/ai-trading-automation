@@ -135,6 +135,12 @@
     - id: product-shell
       name: '@ai-trading-automation/dsh-product-shell'
 
+# First-run guidance above the composer: a short sample exchange and three
+# questions that map onto real capabilities. Dismissible, client-only.
+- insert:
+    - id: onboarding
+      name: '@ai-trading-automation/dsh-onboarding'
+
 # Retain native search settings and provider identity; record actual usage.
 - id: web-search-deepseek
   disabled: true
