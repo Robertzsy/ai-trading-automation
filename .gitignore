@@ -71,3 +71,6 @@ venv/
 
 # Local plans, billing audits and experiment records are not release documents.
 /notes/
+
+# Operations-only hosting and deployment scripts (server paths, tunnel, accounts).
+/hosting/

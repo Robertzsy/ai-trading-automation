@@ -1,8 +1,0 @@
-# The installed product owns the UI. Restore the native Web host's advertised
-# HTTPS origin when starting that UI behind the authenticated reverse proxy.
-- id: web-runtime
-  config:
-    printUrl: true
-    openBrowser: false
-    surfaceContext: false
-    publicUrl: !!js ctx.webStartup.publicUrl
