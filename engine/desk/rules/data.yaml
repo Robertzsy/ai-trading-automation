@@ -1,0 +1,66 @@
+# 数据来源与格式规范（规则化）：一轮分析只允许一个数据快照，所有角色引用同一 data_version。
+# 本文件由 engine/desk/data.py 读取；阈值可按需调整，无需改代码。
+version: 1
+schema_version: 1
+
+sources:
+  quote:
+    tool: investment_market_snapshot
+    engine: engine.data.fetcher.snapshot
+    primary: node:tencent
+    fallbacks: [akshare]
+    refresh: always
+    required: [price, last_trade_date, source, currency]
+    freshness: {max_trading_days: 3}
+    degrade: block
+  bars:
+    tool: investment_market_history
+    engine: engine.data.fetcher.history
+    primary: node:tencent
+    refresh: always
+    required: [date, close]
+    min_rows: 60
+    freshness: {max_trading_days: 3}
+    degrade: block
+  fundamentals:
+    tool: investment_fundamentals
+    engine: engine.data.fundamentals.fetch_fundamentals
+    primary: akshare:em
+    refresh: force            # 每轮强制刷新，不使用 6 小时缓存
+    ttl_minutes: 0
+    required: [period_end, currency, metrics]
+    freshness: {max_period_lag_days: 120, max_fetch_age_hours: 24}
+    degrade: warn
+  news:
+    tool: investment_web_search
+    primary: deepseek-web-search
+    required: [title, url, published_at]
+    freshness: {recent_days: 7}
+    degrade: warn
+    note: 模型摘要必须标记未核验；无日期或日期缺失的条目只能作为背景。
+  macro:
+    engine: engine.macro
+    required: [date, content]
+    freshness: {max_age_days: 3}
+    degrade: warn
+  portfolio:
+    engine: engine.portfolio.account
+    refresh: always
+    required: [cash, holdings]
+  mandate:
+    engine: engine.investment.mandate
+    refresh: always
+    required: [profile, max_position_pct]
+
+quality:
+  block_on: [quote_stale, bars_short, quote_missing]
+  warn_on: [fundamentals_missing, fundamentals_stale, macro_stale, quote_gaps, fundamentals_gaps]
+
+conventions:
+  dates: ISO-8601（YYYY-MM-DD）
+  numbers: 纯数值 + 单位字段；禁止在字符串里夹带单位
+  currency_by_market: {cn: CNY, hk: HKD, us: USD, etf: CNY}
+  period_types: [cumulative, single_quarter, annual]
+  price_source_field: last_trade_date
+  fundamentals_source_field: period_end
+  news_source_fields: [url, published_at, retrieved_at, verified]

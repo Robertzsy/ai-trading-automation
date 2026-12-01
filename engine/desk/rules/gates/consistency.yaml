@@ -1,0 +1,20 @@
+id: consistency
+applies_to: [verdict, portfolio_draft, risk_review, final_decision]
+severity: block
+checks:
+  - id: action_matches_verdict
+    applies_to: [verdict]
+    expr: not artifacts.has('trade_plan') or every(artifacts.trade_plan, t -> not (t.action == 'BUY' and artifact.verdict == 'bearish' and t.confidence < 0.7))
+    message: 动作与研究结论方向冲突且无高置信度理由
+  - id: portfolio_sums
+    applies_to: [portfolio_draft]
+    expr: abs(sum(artifact.decisions, d -> d.target_weight) + artifact.cash_pct - 1) <= 0.01
+    message: 权重与现金之和不等于 1
+  - id: risk_within_bounds
+    applies_to: [risk_review]
+    expr: mandate.get('max_position_pct') is None or every(artifact.decisions, d -> d.target_weight <= mandate.get('max_position_pct'))
+    message: 风险裁决越过授权书边界
+  - id: final_keeps_approved
+    applies_to: [final_decision]
+    expr: every(artifacts.risk_review.decisions, d -> exists(artifact.decisions, f -> f.symbol == d.symbol))
+    message: 最终清单漏掉风险经理已批准的标的

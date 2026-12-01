@@ -1,0 +1,10 @@
+id: trader
+group: decision
+goal: 把裁决转成可执行方案（动作/权重/目标/止损/概率）
+tools: [market_snapshot, calc_indicators, desk_read, desk_submit_artifact]
+artifact: trade_plan
+evidence_min: {"total": 4, "categories": {"price": 2, "thesis": 2}}
+search_budget: 0
+output_hint: {"max_words": 800}
+forbidden: [submit_decisions, subagent_fork, edit, write, bash]
+notes: 必须给 EV 公式与结果；概率有先验时按先验，偏差需给反证；不得只凭置信度否决

@@ -1,0 +1,19 @@
+{
+  "name": "@ai-trading-automation/dsh-investment-desk",
+  "version": "2.5.0",
+  "description": "Analysis desk launch tools and the background DSH role worker",
+  "type": "module",
+  "main": "lib/index.js",
+  "license": "MIT",
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-agent": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-llm": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-credentials": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-settings": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-launch-environment": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-web": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-web-search-deepseek": "0.2.1-rc.3",
+    "@deepseek-ai/dsh-tools": "0.2.1-rc.3"
+  }
+}

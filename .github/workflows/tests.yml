@@ -78,7 +78,7 @@ jobs:
       - run: node --check scripts/macro-environment/run.js
 
       - name: DSH plugin unit tests (node --test)
-        run: node --test "app/plugins/dsh-investment-tools/test/*.test.mjs" "app/plugins/dsh-investment-workflow/test/*.test.mjs" "app/plugins/dsh-dpapi-credentials/test/*.test.mjs" "app/plugins/dsh-product-shell/test/*.test.mjs"
+        run: node --test "app/plugins/dsh-investment-tools/test/*.test.mjs" "app/plugins/dsh-investment-workflow/test/*.test.mjs" "app/plugins/dsh-dpapi-credentials/test/*.test.mjs" "app/plugins/dsh-product-shell/test/*.test.mjs" "app/plugins/dsh-investment-desk/test/*.test.mjs"
 
       - name: Investment skills structural check
         run: node app/scripts/check-skills.mjs
@@ -108,6 +108,9 @@ jobs:
 
       - name: Generated Dashboard is current
         run: node app/plugins/dsh-product-shell/scripts/generate-dashboard.mjs --check
+
+      - name: Generated Analysis Desk is current
+        run: node app/plugins/dsh-product-shell/scripts/generate-desk.mjs --check
 
       - name: README case-study visuals are current
         run: node scripts/generate-case-study.mjs --check

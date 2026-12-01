@@ -1,0 +1,16 @@
+id: numeric
+applies_to: [trade_plan]
+severity: block
+checks:
+  - id: indicators_from_calc
+    expr: calc is None or every(artifact.facts, f -> f.source != 'calc' or calc.contains(f.value, f.window))
+    message: 派生数值与程序计算不一致：{{detail}}
+  - id: ev_formula
+    expr: price is None or abs(artifact.expected_return_20d - (artifact.probability_up_20d * (artifact.upside_target / price - 1) - (1 - artifact.probability_up_20d) * (1 - artifact.downside_stop / price))) <= 0.005
+    message: EV 公式与给定概率/目标/止损不一致
+  - id: currency
+    expr: artifact.currency == cycle.get('currency', artifact.currency)
+    message: 币种口径不一致
+  - id: weight_bounds
+    expr: mandate.get('max_position_pct') is None or 0 <= artifact.target_weight <= mandate.get('max_position_pct')
+    message: 目标权重越过授权书单票上限

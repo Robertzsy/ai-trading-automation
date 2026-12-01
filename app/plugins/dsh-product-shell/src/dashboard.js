@@ -233,8 +233,28 @@ function DashboardPriceChart({history,holding,market,period,type,options,trades}
       onChange:event=>{setCursor(Number(event.target.value));setPinned(true);}})));
 }
 
+function useDeskCycles(){
+  const [rows,setRows]=react.useState([]);
+  react.useEffect(()=>{
+    let stopped=false;
+    const load=async()=>{
+      if(typeof fetch!=='function') return;
+      try{
+        const response=await fetch('/api/investment/desk/cycles?limit=5');
+        const payload=await response.json();
+        if(!stopped) setRows(Array.isArray(payload?.cycles)?payload.cycles:[]);
+      }catch{}
+    };
+    load();
+    const timer=setInterval(load,10000);
+    return ()=>{stopped=true;clearInterval(timer);};
+  },[]);
+  return rows;
+}
+
 function ProductDashboard({onOpenAnalysis}={}) {
   const summaryState=useInvestmentSummary(10000),summary=summaryState.data ?? {},status=summary.status ?? {};
+  const deskCycles=useDeskCycles();
   const [market,setMarket]=react.useState('cn'),[selection,setSelection]=react.useState({}),[period,setPeriod]=react.useState('quarter'),[type,setType]=react.useState('line');
   const [options,setOptions]=react.useState({cost:true,volume:true,trades:true,ma:false});
   // Sliding segmented controls: the thumb lives in the container and follows the
@@ -334,6 +354,7 @@ function ProductDashboard({onOpenAnalysis}={}) {
           dbH('div',{className:'ia-db-allocation',role:'img','aria-label':marketName[market]+tr("ui.asset.allocation")},allocation.map(item=>dbH('span',{key:item.code || 'cash',style:{flex:item.value,background:colors(item),opacity:item.opacity},title:item.name+' '+(item.value/account.equity*100).toFixed(1)+'%'}))),
           dbH('div',{className:'ia-db-allocation-list'},allocation.map(item=>dbH(item.code?'button':'div',{key:item.code || 'cash',className:'ia-db-allocation-item',...(item.code?{type:'button',onClick:()=>choose(item.code),'aria-label':tr("ui.view")+item.name+tr("ui.price.chart")}:{})},
             dbH('i',{style:{background:colors(item),opacity:item.opacity},'aria-hidden':true}),dbH('span',null,item.name),dbH('span',{className:'ia-db-muted'},(item.value/account.equity*100).toFixed(1)+'%'))))):dbH('div',{className:'ia-empty'},tr("ui.no.allocation.data.available"))),
+        dbH('section',{className:'ia-db-panel'},panelHead(tr("ui.desk"),tr("ui.desk.timeline")),deskCycles.length?dbH('ul',{className:'ia-db-timeline'},deskCycles.slice(0,5).map(cycle=>dbH('li',{key:cycle.cycle_id},dbH('b',{className:'ia-num'},(cycle.turn_index??0)+'/'+(cycle.turns_total??8)),dbH('span',{className:'ia-db-timeline-copy'},(marketName[cycle.market] ?? cycle.market ?? '-')+' · '+((cycle.symbols??[]).join('、')||cycle.label||'')),dbH('span',{className:'ia-chip'},cycle.status??'')))):dbH('div',{className:'ia-empty'},tr("ui.desk.no.cycles"))),
         dbH('section',{className:'ia-db-panel'},panelHead(tr("ui.trade.history"),tr("ui.latest.5.simulated.fills")),trades.length?dbH('div',{className:'ia-db-ledger'},trades.slice(-5).reverse().map((trade,i)=>dbH('div',{className:'ia-db-trade',key:trade.id || trade.date+':'+i},
           dbH('span',{className:'ia-db-trade-label','data-side':trade.action==='BUY'?'buy':'sell'},trade.action==='BUY'?tr("ui.buy"):tr("ui.sell")),
           dbH('div',{className:'ia-db-trade-copy'},dbH('b',null,holding.name),dbH('span',{className:'ia-db-muted'},trade.date.replace('T',' ').slice(5,16)+' · '+dbMoney(trade.shares,'',0)+tr("ui.shares.2")+dbMoney(trade.price,currency))),

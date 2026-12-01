@@ -1,0 +1,13 @@
+id: completeness
+applies_to: [cycle_plan, review_note, risk_review, final_decision]
+severity: warn
+checks:
+  - id: required_sections
+    expr: len(artifact.summary) > 50 and count(artifact.risks) >= 1
+    message: 缺少结论或风险描述
+  - id: gaps_disclosed
+    expr: count(artifact.gaps) == 0 or matches(artifact.summary, '缺口|未提供|无法核验')
+    message: 存在数据缺口但未在结论中说明
+  - id: falsify_present
+    expr: count(artifact.falsify_conditions) >= 1
+    message: 缺少失效条件

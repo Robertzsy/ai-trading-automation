@@ -1,0 +1,114 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "symbol",
+    "action",
+    "target_weight",
+    "confidence",
+    "upside_target",
+    "downside_stop",
+    "probability_up_20d",
+    "probability_up_60d",
+    "expected_return_20d",
+    "expected_return_60d",
+    "downside_20d",
+    "reason",
+    "evidence_ids",
+    "falsify",
+    "currency"
+  ],
+  "properties": {
+    "symbol": {
+      "type": "string"
+    },
+    "market": {
+      "type": "string"
+    },
+    "as_of": {
+      "type": "string"
+    },
+    "role": {
+      "type": "string"
+    },
+    "turn": {
+      "type": "string"
+    },
+    "evidence_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "action": {
+      "enum": [
+        "BUY",
+        "SELL",
+        "HOLD",
+        "WATCH"
+      ]
+    },
+    "target_weight": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "upside_target": {
+      "type": "number"
+    },
+    "downside_stop": {
+      "type": "number"
+    },
+    "probability_up_20d": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "probability_up_60d": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "expected_return_20d": {
+      "type": "number"
+    },
+    "expected_return_60d": {
+      "type": "number"
+    },
+    "downside_20d": {
+      "type": "number"
+    },
+    "watch_trigger": {
+      "type": "number"
+    },
+    "watch_expiry_days": {
+      "type": "integer"
+    },
+    "currency": {
+      "type": "string"
+    },
+    "reason": {
+      "type": "string"
+    },
+    "falsify": {
+      "type": "string"
+    },
+    "data_version": {
+      "type": "string"
+    },
+    "data_quality": {
+      "type": "object"
+    }
+  }
+}

@@ -1,0 +1,71 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "symbol",
+    "verdict",
+    "confidence",
+    "key_disagreements",
+    "open_risks",
+    "evidence_ids"
+  ],
+  "properties": {
+    "symbol": {
+      "type": "string"
+    },
+    "market": {
+      "type": "string"
+    },
+    "as_of": {
+      "type": "string"
+    },
+    "role": {
+      "type": "string"
+    },
+    "turn": {
+      "type": "string"
+    },
+    "evidence_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "verdict": {
+      "type": "string",
+      "maxLength": 1000
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "key_disagreements": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "open_risks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "rounds_used": {
+      "type": "integer"
+    },
+    "data_version": {
+      "type": "string"
+    },
+    "data_quality": {
+      "type": "object"
+    }
+  }
+}

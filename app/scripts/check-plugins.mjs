@@ -94,7 +94,7 @@ for (const dir of pluginDirs) {
 
 // Every @ai-trading-automation/* row referenced in the profile patches must exist.
 const referenced = new Set();
-for (const profile of ["investment", "investment-web"]) {
+for (const profile of ["investment", "investment-web", "investment-desk"]) {
   for (const relative of ["cordis.patch.yml", "product/cordis.patch.yml"]) {
     const patchPath = join(profilesRoot, profile, relative);
     if (!existsSync(patchPath)) continue;

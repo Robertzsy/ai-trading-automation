@@ -87,6 +87,8 @@ $declarations = @(
     # DSH plugins
     [pscustomobject]@{ Path = "app/plugins/dsh-investment-tools/package.json"
                        Pattern = '(?m)^  "version"\s*:\s*"([^"]+)"' }
+    [pscustomobject]@{ Path = "app/plugins/dsh-investment-desk/package.json"
+                       Pattern = '(?m)^  "version"\s*:\s*"([^"]+)"' }
     [pscustomobject]@{ Path = "app/plugins/dsh-investment-ui/package.json"
                        Pattern = '(?m)^  "version"\s*:\s*"([^"]+)"' }
     [pscustomobject]@{ Path = "app/plugins/dsh-investment-workflow/package.json"
@@ -96,6 +98,8 @@ $declarations = @(
     [pscustomobject]@{ Path = "app/plugins/dsh-product-shell/package.json"
                        Pattern = '(?m)^  "version"\s*:\s*"([^"]+)"' }
     # DSH profiles
+    [pscustomobject]@{ Path = "app/profiles/investment-desk/package.json"
+                       Pattern = '(?m)^  "version"\s*:\s*"([^"]+)"' }
     [pscustomobject]@{ Path = "app/profiles/investment-web/package.json"
                        Pattern = '(?m)^  "version"\s*:\s*"([^"]+)"' }
     [pscustomobject]@{ Path = "app/profiles/investment/package.json"

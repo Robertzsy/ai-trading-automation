@@ -86,7 +86,11 @@ export class ResearchSearchProvider {
       if (!response.ok) throw new WebError("DeepSeek search HTTP " + response.status, "WEB_PROVIDER_ERROR");
       const body = await response.json(); usage = normalizeUsage(body.usage, "anthropic"); finish = body.stop_reason ?? "unknown";
       return mapSearchResponse(body, { enrich: options.enrichNews === true });
-    } catch (failure) { error = signal?.aborted ? "WEB_ABORTED" : "WEB_PROVIDER_ERROR"; throw failure; }
+    } catch (failure) {
+      error = signal?.aborted ? "WEB_ABORTED" : "WEB_PROVIDER_ERROR";
+      if (usage && failure instanceof Error) failure.searchUsage = usage;
+      throw failure;
+    }
     finally { this.onUsage({ ...row, usage, metered: usage !== null, finish_reason: finish, error, finished_at: new Date().toISOString() }); }
   }
 }

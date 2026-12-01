@@ -1,0 +1,83 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "symbol",
+    "market",
+    "as_of",
+    "role",
+    "stance",
+    "confidence",
+    "summary",
+    "facts",
+    "counter_evidence",
+    "evidence_ids"
+  ],
+  "properties": {
+    "symbol": {
+      "type": "string"
+    },
+    "market": {
+      "type": "string"
+    },
+    "as_of": {
+      "type": "string"
+    },
+    "role": {
+      "type": "string"
+    },
+    "turn": {
+      "type": "string"
+    },
+    "evidence_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "stance": {
+      "enum": [
+        "bullish",
+        "bearish",
+        "neutral",
+        "unknown"
+      ]
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 1600
+    },
+    "facts": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "counter_evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    },
+    "data_version": {
+      "type": "string"
+    },
+    "data_quality": {
+      "type": "object"
+    }
+  }
+}

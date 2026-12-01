@@ -1,0 +1,13 @@
+id: freshness
+applies_to: [research_note, verdict, trade_plan, final_decision]
+severity: block
+checks:
+  - id: as_of_not_future
+    expr: artifact.as_of <= cycle.as_of
+    message: 工件 as_of 晚于本轮数据截止
+  - id: facts_not_future
+    expr: every(artifact.facts, f -> f.as_of <= cycle.as_of)
+    message: 引用了尚未发生的数据：{{detail}}
+  - id: stale_disclosed
+    expr: not (artifact.as_of < cycle.as_of - 3d) or matches(artifact.summary, '陈旧|过期|stale')
+    message: 数据陈旧但未在结论中披露

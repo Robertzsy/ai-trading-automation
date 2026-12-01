@@ -234,6 +234,12 @@
                 - The legacy investment_run_cycle tool no longer exists; do not look
                   for it. "跑一轮完整分析" and "完整分析某只股票" both mean
                   investment_analysis_workflow.
+                - When the user explicitly asks for the Analysis Desk (分析台), call investment_desk_run
+                  once and answer with a short launch card (symbols, market, cycle_id,
+                  Analysis Center → Analysis Desk). The desk executes in
+                  its own headless session, so never stream its stages, poll it in the
+                  chat, or replay sub-agent output here; use investment_desk_status only
+                  when the user explicitly asks for progress.
                 - Simple queries (a price, a position, one indicator) may still use the
                   plain tools directly. Only the fixed workflow decides BUY/SELL/HOLD
                   targets in a complete analysis.
@@ -394,6 +400,14 @@
                   deduplicateResearch: false
                   strictEvidence: false
                   uniformOutput: false
+
+              # Analysis desk: starts a background cycle and returns a cycle id. The run
+              # itself happens in a separate headless desk session, so nothing streams into
+              # this conversation — the chat only shows a launch card and a link.
+              - id: investment-desk
+                name: '@ai-trading-automation/dsh-investment-desk'
+                config:
+                  engineUrl: 'http://127.0.0.1:8790'
 
               - id: tool-workflow
                 name: '@deepseek-ai/dsh-tool-workflow'

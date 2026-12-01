@@ -1,0 +1,16 @@
+id: evidence
+applies_to: [research_note, debate_round, verdict, risk_view, final_decision]
+severity: block
+checks:
+  - id: evidence_ids_registered
+    expr: every(artifact.evidence_ids, id -> exists(registry.ids, id))
+    message: 引用了未登记的证据 id：{{missing}}
+  - id: evidence_minimum
+    expr: count(artifact.evidence_ids) >= role.evidence_min.get('total', 0)
+    message: '{{role}} 证据不足（{{count}}/{{min}}）'
+  - id: category_minimum
+    expr: every(role.evidence_min.get('categories', {}), (name, min) -> registry.by_category(artifact.evidence_ids, name) >= min)
+    message: '{{role}} 覆盖类别不足：{{detail}}'
+  - id: no_duplicate_ids
+    expr: count(artifact.evidence_ids) == count(unique(artifact.evidence_ids))
+    message: 证据 id 重复

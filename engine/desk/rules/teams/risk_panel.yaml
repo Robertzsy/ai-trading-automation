@@ -1,0 +1,42 @@
+id: risk_panel
+mechanism: agent_team
+members: [risk_aggressive, risk_conservative, risk_neutral, risk_manager]
+rounds: 1
+spawn:
+  provider: fresh
+  interrupt: true
+shared_inputs: [cycle_plan, research_notes, verdict, trade_plans, portfolio_draft, mandate]
+peer_messaging: true
+member_skills:
+  risk_aggressive: desk-risk-aggressive
+  risk_conservative: desk-risk-conservative
+  risk_neutral: desk-risk-neutral
+  risk_manager: desk-risk-manager
+member_prompt: |
+  你是本轮风险评审团队的 {{role}}。先加载技能 {{skill}}（职责、方法、输出格式都在技能里），按它执行。
+  本轮焦点：{{focus}}
+  cycle_id: {{cycle_id}}；turn: risk；data_version: {{data_version}}
+  数据用 desk_read(kind="data") 读取；上游工件用 desk_read(kind="artifact") 读取；只引用已登记证据 id。
+  风险经理在三位视角提交后按技能里的 risk_review 格式提交；其余三位提交 risk_view。
+task_dag:
+  - id: risk-aggressive-view
+    owner: risk_aggressive
+    deliverable: risk_view
+  - id: risk-conservative-view
+    owner: risk_conservative
+    deliverable: risk_view
+  - id: risk-neutral-view
+    owner: risk_neutral
+    deliverable: risk_view
+  - id: risk-manager-review
+    owner: risk_manager
+    deliverable: risk_review
+    depends_on: [risk-aggressive-view, risk-conservative-view, risk-neutral-view]
+focus_prompt: |
+  本轮要裁决的方案：{{draft_summary}}
+  允许引用的证据 id：{{allowed_ids}}
+termination: [rounds_reached, lead_declared_converged]
+synthesis:
+  by: risk_manager
+  artifact: risk_review
+  authority: 仓位与止损，不是方向否决

@@ -393,6 +393,30 @@ export function apply(ctx) {
       },
     });
 
+    const deskRoute = ctx.webServer.register({
+      kind: "prefix",
+      path: "/api/investment/desk",
+      handler: async (req, res) => {
+        try {
+          const url = new URL(req.url ?? "", "http://127.0.0.1");
+          const suffix = url.pathname.slice("/api/investment/desk".length) || "";
+          const method = req.method ?? "GET";
+          const query = method === "GET" && ["/cycles", "/status", "/artifacts", "/evidence", "/data",
+            "/events", "/usage", "/rules", "/report"].includes(suffix);
+          const command = method === "POST" && ["/run", "/cancel", "/resume", "/rules/reload"].includes(suffix);
+          if (!query && !command) {
+            sendJson(res, 404, { ok: false, error: "Unknown desk route" });
+            return;
+          }
+          const target = "/api/desk" + suffix + (url.search || "");
+          const body = method === "GET" || method === "HEAD" ? undefined : await readBody(req);
+          sendJson(res, 200, await engineFetch(target, { method, body }));
+        } catch (error) {
+          sendJson(res, 400, { ok: false, error: String(error?.message ?? error) });
+        }
+      },
+    });
+
     return () => {
       historyRoute();
       summary();
@@ -401,6 +425,7 @@ export function apply(ctx) {
       commandRoute();
       analysisRoute();
       reportsRoute();
+      deskRoute();
     };
   }, "ai-trading-automation: investment data proxy");
 }

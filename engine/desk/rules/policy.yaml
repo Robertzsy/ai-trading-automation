@@ -1,0 +1,59 @@
+version: 1
+tools:
+  lead:
+    - market_snapshot
+    - market_history
+    - fundamentals_get
+    - news_search
+    - calc_indicators
+    - screening_run
+    - portfolio_get
+    - mandate_get
+    - desk_submit_artifact
+    - desk_read
+    - desk_evidence_register
+    - desk_rules
+    - investment_desk_status
+  worker:
+    inherit: roles/*.yaml.tools
+  team_member:
+    inherit: roles/*.yaml.tools
+  forbidden_everywhere:
+    - submit_decisions
+    - set_strategy
+    - control_account
+    - reset_account
+    - bash
+    - pwsh
+    - edit
+    - write
+limits:
+  max_children_per_turn: 4
+  max_subagent_depth: 1
+  max_followups_per_role: 2
+  turn_timeout_seconds: 900
+  cycle_timeout_seconds: 2400
+  max_turns: 8
+budget:
+  soft_limits: {}
+  warn_at_pct: 80
+models:
+  default: {provider: deepseek-official, model: deepseek-flash, reasoning: high}
+  per_role: {}
+telemetry:
+  usage: true
+  cache: true
+  persist_prompts: briefs_only
+desk:
+  dsh_home: runtime/desk/home
+  profile: investment-desk
+  notification: {on_start: true, on_finish: true, on_failure: true}
+agent_team:
+  enabled: true
+  service: '@deepseek-ai/dsh-experimental-agent-team'
+  tools: '@deepseek-ai/dsh-experimental-tool-agent-team'
+  fresh_provider: spawn
+  fork_provider: fork
+  peer_messaging: true
+  shared_task_dag: true
+  interrupt: true

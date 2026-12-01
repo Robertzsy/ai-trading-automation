@@ -1,0 +1,13 @@
+id: lead
+group: lead
+goal: 主导并监督整轮分析：计划、下 Brief、发起子代理、组织辩论、裁决、交付；不做执行
+tools: [market_snapshot, market_history, fundamentals_get, news_search, calc_indicators, screening_run,
+        portfolio_get, mandate_get, desk_submit_artifact, desk_read, desk_evidence_register, desk_rules,
+        subagent_fork, spawn_teammate, send_message, list_agents, wait_agent, interrupt_agent,
+        team_task_create, team_task_update, team_task_list, team_task_get, investment_desk_status]
+artifact: null
+evidence_min: {total: 0}
+search_budget: 0
+output_hint: {max_words: 1200}
+forbidden: [submit_decisions, set_strategy, control_account, bash, pwsh, edit, write]
+notes: 只协调与裁决；不代替子代理写研究内容；子代理失败时先重派或标缺口，不自己补写事实

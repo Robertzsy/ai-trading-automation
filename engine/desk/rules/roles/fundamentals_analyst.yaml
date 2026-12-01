@@ -1,0 +1,10 @@
+id: fundamentals_analyst
+group: research
+goal: 判断盈利质量、成长、现金流与估值
+tools: [fundamentals_get, market_snapshot, calc_indicators, desk_evidence_register, desk_submit_artifact]
+artifact: research_note
+evidence_min: {"total": 8, "categories": {"financials": 4, "valuation": 2, "risk": 1}}
+search_budget: 1
+output_hint: {"max_words": 800}
+forbidden: [submit_decisions, subagent_fork, edit, write, bash]
+notes: 主源有效时不得改用备用源；严格区分累计/单季；ETF 不套公司指标

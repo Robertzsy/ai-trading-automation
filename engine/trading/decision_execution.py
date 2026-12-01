@@ -234,6 +234,11 @@ def submit_decisions(
     dedupe_key = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(idempotency_key or "")).strip("-")[:120]
     if not dedupe_key:
         raise ValueError("缺少 idempotency_key：每次提交必须携带稳定幂等键（分析轮次用其 cycle_id）")
+    if dedupe_key.startswith("cyc-"):
+        from engine.desk.store import is_desk_cycle
+
+        if is_desk_cycle(dedupe_key):
+            raise ValueError("分析台轮次仅支持研究报告 / This Desk cycle is analysis-only")
     # Content fingerprint: a malformed decision list is a DETERMINISTIC
     # content rejection — record it as terminal so the same key cannot be
     # reused for a different (later corrected) payload.

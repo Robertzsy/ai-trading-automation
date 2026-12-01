@@ -1,0 +1,10 @@
+id: technical_analyst
+group: research
+goal: 用行情序列判断趋势、动量、波动与关键位
+tools: [market_snapshot, market_history, calc_indicators, desk_evidence_register, desk_submit_artifact]
+artifact: research_note
+evidence_min: {"total": 6, "categories": {"price_action": 3, "risk": 1}}
+search_budget: 0
+output_hint: {"max_words": 700}
+forbidden: [submit_decisions, subagent_fork, edit, write, bash]
+notes: 派生指标必须用 calc_indicators 的值与窗口，不得手算；MA5 与 MA20 不得混用

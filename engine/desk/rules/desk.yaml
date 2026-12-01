@@ -1,0 +1,87 @@
+version: 1
+name: desk
+lead:
+  preset: investment-desk
+  session_scope: market
+  first_turn_must_complete: true
+  persona: lead
+turns:
+  - id: plan
+    index: 0
+    role: lead
+    prompt: prompts/plan.md
+    artifact: cycle_plan
+    submit_roles: [lead]
+    children: []
+    gates: []
+  - id: research
+    index: 1
+    role: lead
+    prompt: prompts/dispatch.md
+    children:
+      group: research
+      parallel: true
+      brief_from: cycle_plan
+    artifact: null
+    gates: [evidence]
+  - id: review
+    index: 2
+    role: lead
+    prompt: prompts/review.md
+    artifact: review_note
+    submit_roles: [lead]
+    children:
+      group: research
+      conditional: gaps
+      max_followups: 2
+    gates: [evidence, completeness, data]
+  - id: debate
+    index: 3
+    role: lead
+    prompt: prompts/debate.md
+    team: debate
+    artifact: verdict
+    submit_roles: [researcher]
+    gates: [evidence, consistency, data]
+  - id: trade
+    index: 4
+    role: lead
+    prompt: prompts/trade.md
+    children: [{role: trader}]
+    artifact: trade_plan
+    submit_roles: [trader]
+    gates: [numeric, consistency, data]
+  - id: portfolio
+    index: 5
+    role: lead
+    prompt: prompts/portfolio.md
+    children: [{role: portfolio_manager}]
+    artifact: portfolio_draft
+    submit_roles: [portfolio_manager]
+    gates: [consistency, data]
+  - id: risk
+    index: 6
+    role: lead
+    prompt: prompts/risk.md
+    team: risk_panel
+    artifact: risk_review
+    submit_roles: [risk_manager]
+    gates: [evidence, consistency, data]
+  - id: final
+    index: 7
+    role: lead
+    prompt: prompts/final.md
+    artifact: final_decision
+    submit_roles: [final_manager]
+    gates: [completeness, consistency, data]
+retry:
+  turn_max_attempts: 2
+  on_gate_block: repair
+  on_child_failure: reassign
+escalation:
+  triggers:
+    - repeated_gate_block: 2
+    - data_unavailable: true
+    - rules_conflict: true
+  action: checkpoint_and_report
+  fallback_protocol: legacy_workflow

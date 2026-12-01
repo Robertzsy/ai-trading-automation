@@ -2114,5 +2114,105 @@
   "motion.stage.final_decision": {
     "zh": "最终决策",
     "en": "Final decision"
+  },
+  "ui.desk": {
+    "zh": "分析台",
+    "en": "Analysis desk"
+  },
+  "ui.desk.report": {
+    "zh": "决策报告",
+    "en": "Decision report"
+  },
+  "ui.desk.execution.mode": {
+    "zh": "执行模式",
+    "en": "Execution mode"
+  },
+  "ui.desk.mode.task.sessions": {
+    "zh": "独立任务会话",
+    "en": "Separate task sessions"
+  },
+  "ui.desk.mode.lead.session": {
+    "zh": "常驻 Lead 会话",
+    "en": "Persistent Lead session"
+  },
+  "ui.desk.symbols": {
+    "zh": "标的代码，用逗号分隔",
+    "en": "Comma-separated tickers"
+  },
+  "ui.desk.timeline": {
+    "zh": "回合时间线",
+    "en": "Turn timeline"
+  },
+  "ui.desk.artifacts": {
+    "zh": "工件",
+    "en": "Artifacts"
+  },
+  "ui.desk.usage": {
+    "zh": "用量",
+    "en": "Usage"
+  },
+  "ui.desk.rules": {
+    "zh": "规则",
+    "en": "Rules"
+  },
+  "ui.desk.no.cycles": {
+    "zh": "暂无分析台轮次",
+    "en": "No desk cycles yet"
+  },
+  "ui.desk.empty": {
+    "zh": "暂无数据",
+    "en": "No data"
+  },
+  "ui.desk.version": {
+    "zh": "规则版本",
+    "en": "Rules version"
+  },
+  "ui.desk.reload": {
+    "zh": "重载规则",
+    "en": "Reload rules"
+  },
+  "ui.desk.reloading": {
+    "zh": "重载中…",
+    "en": "Reloading…"
+  },
+  "ui.desk.turns": {
+    "zh": "回合",
+    "en": "Turns"
+  },
+  "ui.desk.roles": {
+    "zh": "角色",
+    "en": "Roles"
+  },
+  "ui.desk.gates": {
+    "zh": "闸门",
+    "en": "Gates"
+  },
+  "ui.desk.cache": {
+    "zh": "缓存命中",
+    "en": "Cache hit"
+  },
+  "ui.desk.requests": {
+    "zh": "请求",
+    "en": "Requests"
+  },
+  "ui.desk.cost": {
+    "zh": "费用估算",
+    "en": "Cost estimate"
+  },
+  "ui.desk.role": {
+    "zh": "角色",
+    "en": "Role"
+  },
+  "ui.desk.evidence.items": {
+    "zh": " 条证据",
+    "en": " evidence items"
+  },
+  "ui.desk.artifacts.count": {
+    "zh": " 个工件",
+    "en": " artifacts"
+  },
+  "ui.desk.rules.hint": {
+    "zh": "规则数据化：改规则文件后点重载即可生效，进行中的轮次锁定旧版本。",
+    "en": "Rules are data: edit the rule files and reload; in-flight cycles stay on the pinned version."
   }
 }

@@ -1,0 +1,5 @@
+{
+  "name": "@ai-trading-automation/investment-desk-bundle",
+  "private": true,
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

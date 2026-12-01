@@ -1,0 +1,14 @@
+{
+  "name": "investment-desk-profile",
+  "private": true,
+  "version": "2.5.0",
+  "dsh": {
+    "profile": {
+      "bundles": [
+        "@deepseek-ai/dsh-base",
+        "@deepseek-ai/dsh-headless",
+        "./product"
+      ]
+    }
+  }
+}

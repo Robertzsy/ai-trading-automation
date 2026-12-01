@@ -1,0 +1,10 @@
+id: data
+applies_to: [research_note, review_note, verdict, trade_plan, portfolio_draft, risk_view, risk_review, final_decision]
+severity: block
+checks:
+  - id: data_version_present
+    expr: artifact.get('data_version') == cycle.get('data_version')
+    message: 工件必须携带本轮 data_version（当前 {{artifact_version}} / 期望 {{cycle_version}}）
+  - id: data_quality_disclosed
+    expr: cycle.get('data_blocking') in (None, []) or matches(artifact.get('summary', ''), '数据|缺口|时效|不可用')
+    message: 本轮数据存在阻断项，但结论未披露

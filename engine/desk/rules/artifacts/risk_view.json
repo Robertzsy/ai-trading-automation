@@ -1,0 +1,72 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "role",
+    "approved",
+    "assessment",
+    "adjustments",
+    "evidence_ids"
+  ],
+  "properties": {
+    "symbol": {
+      "type": "string"
+    },
+    "market": {
+      "type": "string"
+    },
+    "as_of": {
+      "type": "string"
+    },
+    "role": {
+      "enum": [
+        "risk_aggressive",
+        "risk_conservative",
+        "risk_neutral"
+      ]
+    },
+    "turn": {
+      "type": "string"
+    },
+    "evidence_ids": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "approved": {
+      "type": "boolean"
+    },
+    "assessment": {
+      "type": "string",
+      "maxLength": 1200
+    },
+    "adjustments": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "hard_blocks": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "what_would_change": {
+      "type": "string"
+    },
+    "data_version": {
+      "type": "string"
+    },
+    "data_quality": {
+      "type": "object"
+    }
+  }
+}

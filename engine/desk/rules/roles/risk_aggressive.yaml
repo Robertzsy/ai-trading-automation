@@ -1,0 +1,10 @@
+id: risk_aggressive
+group: risk
+goal: 找出值得承担的风险与错失机会，给出参与方案
+tools: [desk_read, desk_submit_artifact]
+artifact: risk_view
+evidence_min: {"total": 3, "categories": {"upside": 2, "risk": 1}}
+search_budget: 0
+output_hint: {"max_words": 500}
+forbidden: [submit_decisions, subagent_fork, edit, write, bash]
+notes: 先给参与方案，再给失效条件

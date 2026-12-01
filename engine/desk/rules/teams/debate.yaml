@@ -1,0 +1,43 @@
+id: debate
+mechanism: agent_team
+members: [bull, bear]
+rounds: 2
+spawn:
+  provider: fresh
+  interrupt: true
+shared_inputs: [cycle_plan, research_notes, evidence_registry]
+peer_messaging: true
+member_skills:
+  bull: desk-bull
+  bear: desk-bear
+member_prompt: |
+  你是本轮多空辩论团队的 {{role}}。先加载技能 {{skill}}（职责、方法、输出格式都在技能里），按它执行。
+  本轮焦点：{{focus}}
+  cycle_id: {{cycle_id}}；turn: debate；round: {{round}}；data_version: {{data_version}}
+  数据用 desk_read(kind="data") 读取；证据用 desk_read(kind="evidence") 读取，只引用其中的 id。
+  每轮只提交一份 debate_round（side={{role}}, round={{round}}）；收到第 2 轮通知后只提交一份 round=2 的工件，然后停止，不要重复提交。
+task_dag:
+  - id: bull-open
+    owner: bull
+    deliverable: debate_round
+  - id: bear-open
+    owner: bear
+    deliverable: debate_round
+  - id: bull-rebut
+    owner: bull
+    deliverable: debate_round
+    depends_on: [bear-open]
+  - id: bear-rebut
+    owner: bear
+    deliverable: debate_round
+    depends_on: [bull-open]
+  - id: verdict
+    owner: lead
+    deliverable: verdict
+    depends_on: [bull-rebut, bear-rebut]
+focus_prompt: |
+  第 {{round}} 轮焦点：{{focus}}
+  对手核心论点（Lead 摘录）：{{opponent_points}}
+termination: [rounds_reached, no_new_evidence_both_sides, lead_declared_converged]
+synthesis: {by: lead, artifact: verdict}
+independence_check: {overlap_max: 0.6, on_violation: warn}

@@ -120,7 +120,7 @@ Write-Host ("   gate interpreter: {0} ({1})" -f $node.Exe, $node.Source)
 # 4. DSH app gates: plugin unit tests + skill structure/tool-reference check +
 #    plugin packaging/client-contract check.
 Run-Step "DSH plugin unit tests (node --test)" {
-    & $node.Exe --test "app/plugins/dsh-investment-tools/test/*.test.mjs" "app/plugins/dsh-investment-workflow/test/*.test.mjs" "app/plugins/dsh-dpapi-credentials/test/*.test.mjs" "app/plugins/dsh-product-shell/test/*.test.mjs" | Out-Null
+    & $node.Exe --test "app/plugins/dsh-investment-tools/test/*.test.mjs" "app/plugins/dsh-investment-workflow/test/*.test.mjs" "app/plugins/dsh-dpapi-credentials/test/*.test.mjs" "app/plugins/dsh-product-shell/test/*.test.mjs" "app/plugins/dsh-investment-desk/test/*.test.mjs" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "node --test exit code $LASTEXITCODE" }
 }
 Run-Step "Investment skills structural check" {

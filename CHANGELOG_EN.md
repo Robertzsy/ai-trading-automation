@@ -4,6 +4,13 @@
 
 See the [README](README_EN.md) for installation and usage, and [GitHub Releases](https://github.com/Robertzsy/ai-trading-automation/releases) for published builds.
 
+## 2.5.0 — Background Analysis Desk (2026-12-01)
+
+- The Analysis Center can launch background research for 1–8 securities in one market. It shows tasks, artifacts, evidence, usage and the final report.
+- Persistent Lead mode shares a session across planning, review, adjudication and the final report. Each debate side keeps its session for round two and receives the opposing opening case.
+- Resuming a cycle retains accepted artifacts. The final report follows the accepted risk actions and position limits.
+- Windows x64 installer and portable packages are available. See the [2.5.0 release notes](docs/RELEASE_NOTES_2.5.0_EN.md).
+
 ## 2.4.0 — Bilingual support, multi-factor and event-driven screening and research workflow improvements (2026-11-01)
 
 See the [2.4.0 release notes](docs/RELEASE_NOTES_2.4.0_EN.md) for full rules, compatibility details and installation.

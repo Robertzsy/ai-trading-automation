@@ -4,7 +4,7 @@
 
 [简体中文](README.md) | [English](README_EN.md)
 
-[![Release](https://img.shields.io/badge/release-v2.4.0-brightgreen)](https://github.com/Robertzsy/ai-trading-automation/releases/tag/v2.4.0)
+[![Release](https://img.shields.io/badge/release-v2.5.0-brightgreen)](https://github.com/Robertzsy/ai-trading-automation/releases/tag/v2.5.0)
 [![Live Demo](https://img.shields.io/badge/live%20demo-online-brightgreen)](https://aitradinglab.online)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey)]()
@@ -15,7 +15,7 @@ AI Trading Automation 是一款将**多因子量化筛选、组合优化与多�
 
 2.x 基于 DeepSeek Harness（DSH）构建，提供总览、投资助手、投资研究和设置四个工作区。
 
-最新版本 **2.4.0**：中英文支持、多因子与事件驱动选股、日报公司事件接入、研究进度与动效改进，以及 DSH 升级和启动、调度修复。
+最新版本 **2.5.0** 新增后台分析台，可按标的启动研究并跟踪证据、用量和报告，支持常驻 Lead 和双轮多空辩论。
 
 > 本项目只支持研究与模拟交易，不连接真实券商，也不应直接用于真实资金决策。
 
@@ -64,10 +64,10 @@ AI Trading Automation 是一款将**多因子量化筛选、组合优化与多�
 
 ## 安装
 
-- 下载 [v2.4.0 Release](https://github.com/Robertzsy/ai-trading-automation/releases/tag/v2.4.0) 中的 `AiTradingAutomation-Setup-x64.exe`
+- 下载 [v2.5.0 Release](https://github.com/Robertzsy/ai-trading-automation/releases/tag/v2.5.0) 中的 `AiTradingAutomation-Setup-x64.exe`
 - 支持 Windows 10/11 x64；安装包内置 Python、Node.js、.NET 桌面运行时与 WebView2 兜底安装程序
 
-校验文件：[AiTradingAutomation-Setup-x64.exe.sha256](https://github.com/Robertzsy/ai-trading-automation/releases/download/v2.4.0/AiTradingAutomation-Setup-x64.exe.sha256)。下载后可在 PowerShell 中计算安装包的 SHA-256，与校验文件比较：
+校验文件：[AiTradingAutomation-Setup-x64.exe.sha256](https://github.com/Robertzsy/ai-trading-automation/releases/download/v2.5.0/AiTradingAutomation-Setup-x64.exe.sha256)。下载后可在 PowerShell 中计算安装包的 SHA-256，与校验文件比较：
 
 ```powershell
 Get-FileHash .\AiTradingAutomation-Setup-x64.exe -Algorithm SHA256
@@ -201,6 +201,7 @@ Python 投资引擎
 
 | 版本 | 核心变化 |
 |---|---|
+| 2.5.0 | 后台分析台、常驻 Lead、双轮多空辩论、轮次恢复和风控约束。 |
 | 2.4.0 | 双语、多因子与事件驱动选股、日报接入、研究进度与动效，以及 DSH、启动和调度修复。 |
 | 2.3.0 | 选股针对性、研究可执行性、分析成本与投资总览界面更新。 |
 | 2.2.1 | 投资研究工作区、本地股票推荐、失败恢复与修复确认。 |
@@ -212,7 +213,7 @@ Python 投资引擎
 | 2.1.0 | 独立桌面界面与产品设置。 |
 | 2.0.0 | 桌面应用与多智能体流程重构。 |
 
-更新记录见 [中文更新日志](CHANGELOG.md) 和 [v2.4.0 发行说明](docs/RELEASE_NOTES_2.4.0.md)。
+更新记录见 [中文更新日志](CHANGELOG.md) 和 [v2.5.0 发行说明](docs/RELEASE_NOTES_2.5.0.md)。
 
 ## 安全边界
 

@@ -1,0 +1,3 @@
+# User configuration overrides. Shipped definitions live in ./product/.
+# Settings writes this file; upgrades preserve it.
+[]

@@ -349,7 +349,8 @@ def select_provider(market: str, symbol: str, *, timeout: float = 45,
     return packet
 
 
-def fetch_fundamentals(market: str, symbol: str, *, ttl_minutes: int = 360, timeout: float = 45) -> dict:
+def fetch_fundamentals(market: str, symbol: str, *, ttl_minutes: int = 360, timeout: float = 45,
+                       force_refresh: bool = False) -> dict:
     raw = str(symbol).strip().upper()
     if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", raw):
         raw = raw[-2:] + raw[:6]
@@ -364,16 +365,17 @@ def fetch_fundamentals(market: str, symbol: str, *, ttl_minutes: int = 360, time
         lock = _locks.setdefault(key, threading.Lock())
     path = CACHE_DIR / ref.market / f"{normalized}.json"
     with lock:
-        try:
-            cached = json.loads(path.read_text(encoding="utf-8"))
-            fetched = datetime.fromisoformat(cached["fetched_at"])
-            age = (datetime.now(timezone.utc) - fetched).total_seconds()
-            ttl = max(1, ttl_minutes) * 60 if cached.get("status") == "ok" else 30
-            if (cached.get("schema_version") == SCHEMA_VERSION and cached.get("policy") == POLICY
-                    and (cached.get("market"), cached.get("symbol")) == key and 0 <= age < ttl):
-                return {**cached, "cached": True}
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+        if not force_refresh:
+            try:
+                cached = json.loads(path.read_text(encoding="utf-8"))
+                fetched = datetime.fromisoformat(cached["fetched_at"])
+                age = (datetime.now(timezone.utc) - fetched).total_seconds()
+                ttl = max(1, ttl_minutes) * 60 if cached.get("status") == "ok" else 30
+                if (cached.get("schema_version") == SCHEMA_VERSION and cached.get("policy") == POLICY
+                        and (cached.get("market"), cached.get("symbol")) == key and 0 <= age < ttl):
+                    return {**cached, "cached": True}
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         packet = select_provider(ref.market, normalized, timeout=timeout)
         packet["cached"] = False
         try:

@@ -1,0 +1,29 @@
+# Dedicated DSH host for the engine's assigned role batches.
+- id: headless-startup
+  disabled: true
+- id: headless-runner
+  disabled: true
+
+- id: system-prompt
+  config:
+    personaPrefix: >-
+      你是后台分析台中受指派的投资研究角色。只完成引擎交给你的工件。
+      区分事实、推导和假设，按证据截止时点和风险边界工作。
+      用该角色的工具登记证据并提交结构化工件。
+
+- id: session-telemetry-otel
+  config:
+    mode: DISABLED
+    shutdownTimeoutMillis: 3000
+- id: plan-mode
+  disabled: true
+- id: web-search-deepseek
+  disabled: true
+
+- insert:
+    - id: investment-desk-worker
+      name: '@ai-trading-automation/dsh-investment-desk/lib/worker.js'
+    - id: investment-research-search
+      name: '@ai-trading-automation/dsh-investment-tools/lib/research-search.js'
+      config:
+        apiKeyEnv: DEEPSEEK_API_KEY

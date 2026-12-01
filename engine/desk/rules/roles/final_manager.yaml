@@ -1,0 +1,10 @@
+id: final_manager
+group: decision
+goal: 给出最终清单与理由、反证、失效条件
+tools: [desk_read, desk_submit_artifact]
+artifact: final_decision
+evidence_min: {"total": 6, "categories": {"decision": 4, "risk": 2}}
+search_budget: 0
+output_hint: {"max_words": 1000}
+forbidden: [submit_decisions, subagent_fork, edit, write, bash]
+notes: 不得越过授权书；所有决策必须带证据 id 与失效条件

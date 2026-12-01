@@ -2,6 +2,7 @@
   "plugins": [
     "dsh-dpapi-credentials",
     "dsh-investment-tools",
+    "dsh-investment-desk",
     "dsh-investment-ui",
     "dsh-investment-workflow",
     "dsh-onboarding",
@@ -10,11 +11,26 @@
   "skills": [
     "account-management",
     "complete-investment-cycle",
+    "desk-lead",
     "market-overview",
     "portfolio-optimization",
     "portfolio-review",
     "security-analysis",
     "self-maintenance",
-    "stock-screening"
+    "stock-screening",
+    "desk-technical-analyst",
+    "desk-fundamentals-analyst",
+    "desk-news-analyst",
+    "desk-sentiment-analyst",
+    "desk-researcher",
+    "desk-trader",
+    "desk-portfolio-manager",
+    "desk-final-manager",
+    "desk-bull",
+    "desk-bear",
+    "desk-risk-aggressive",
+    "desk-risk-conservative",
+    "desk-risk-neutral",
+    "desk-risk-manager"
   ]
 }

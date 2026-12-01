@@ -1,0 +1,10 @@
+id: risk_conservative
+group: risk
+goal: 只讲失败路径与可承受损失
+tools: [desk_read, desk_submit_artifact]
+artifact: risk_view
+evidence_min: {"total": 3, "categories": {"downside": 2, "risk": 1}}
+search_budget: 0
+output_hint: {"max_words": 500}
+forbidden: [submit_decisions, subagent_fork, edit, write, bash]
+notes: 必须区分硬违规、逻辑失效与普通波动

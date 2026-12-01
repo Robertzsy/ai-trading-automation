@@ -150,6 +150,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(500, {"ok": False, "error": str(exc)[:1000]})
 
     def _route_get(self, path: str) -> None:
+        from engine.api import desk_routes
+
+        if desk_routes.handle_get(self, path):
+            return
         if path == "/api/locale":
             from engine.localization import locale_preference, ui_language
             self._send(200, {"ok":True, "language":locale_preference(), "resolved_language":ui_language()})
@@ -525,6 +529,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, {"ok": False, "error": "invalid access token"})
             return
         path = urlsplit(self.path).path
+        from engine.api import desk_routes
+
+        if desk_routes.handle_post(self, path):
+            return
         if path == "/api/locale":
             payload = _read_json(self) or {}
             try:
@@ -784,6 +792,15 @@ class _Handler(BaseHTTPRequestHandler):
 def serve(*, host: str = "127.0.0.1", port: int = 8790) -> None:
     logger.info("Starting engine command API on %s:%s", host, port)
     server = ThreadingHTTPServer((host, port), _Handler)
+    from engine.api import desk_routes
+    from engine.desk.storage import desk_root
+    from engine.desk.store import DATABASE_NAME
+
+    if (desk_root() / DATABASE_NAME).exists():
+        try:
+            desk_routes.service(server).restore_interrupted()
+        except Exception:
+            logger.exception("desk startup recovery failed")
 
     # Recovery scan runs only after the socket is bound/listening: resumed
     # headless rounds must be able to post their checkpoints back to THIS
@@ -809,3 +826,5 @@ def serve(*, host: str = "127.0.0.1", port: int = 8790) -> None:
         pass
     finally:
         server.server_close()
+        if getattr(server, "desk_service", None) is not None:
+            server.desk_service.close()

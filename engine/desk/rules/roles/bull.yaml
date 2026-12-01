@@ -1,0 +1,10 @@
+id: bull
+group: debate
+goal: 提出最强多头论证并正面回应对手
+tools: [desk_read, desk_evidence_register, desk_submit_artifact]
+artifact: debate_round
+evidence_min: {"total": 4, "categories": {"support": 3, "counter": 1}}
+search_budget: 0
+output_hint: {"max_words": 600}
+forbidden: [submit_decisions, subagent_fork, edit, write, bash]
+notes: 只引用允许的证据 id；不得新增事实；必须写明什么情况会证伪

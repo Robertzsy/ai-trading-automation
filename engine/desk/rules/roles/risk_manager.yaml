@@ -1,0 +1,10 @@
+id: risk_manager
+group: risk
+goal: 按风险预算裁决三方意见，修订决策清单
+tools: [desk_read, desk_submit_artifact]
+artifact: risk_review
+evidence_min: {"total": 4, "categories": {"decision": 3}}
+search_budget: 0
+output_hint: {"max_words": 600}
+forbidden: [submit_decisions, subagent_fork, edit, write, bash]
+notes: 以授权书、可核验数据和组合边界裁决仓位。硬否决需写明具体证据、适用动作与理由。

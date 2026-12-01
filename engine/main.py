@@ -157,12 +157,21 @@ def main() -> None:
     # run_cycle commands, run drives scheduled rounds) registers the DSH
     # bridge runner; the scheduler and broker locks keep parallel rounds safe.
     if args.command in {"run", "serve", "once", "catchup"}:
+        installed = False
         try:
-            from engine.dsh_bridge import install_dsh_runner
+            from engine.desk.runner import install_desk_runner
 
-            install_dsh_runner()
+            installed = install_desk_runner()
         except Exception:
-            logger.exception("DSH bridge runner installation failed")
+            logger.exception("Desk runner installation failed")
+            installed = False
+        if not installed:
+            try:
+                from engine.dsh_bridge import install_dsh_runner
+
+                install_dsh_runner()
+            except Exception:
+                logger.exception("DSH bridge runner installation failed")
 
     if args.command == "init":
         from engine.portfolio import account
