@@ -26,7 +26,8 @@ def _fundamentals(period="2026-09-30", fetched="2026-11-28T00:00:00+00:00", stat
         "records": [{"period_end": period, "period_start": "2026-01-01", "period_type": "cumulative",
                      "disclosed_at": None, "currency": "CNY",
                      "metrics": {"revenue": {"value": 401243.0, "unit": "CNY_million"},
-                                 "net_income_parent": {"value": 114115.0, "unit": "CNY_million"}}}],
+                                 "net_income_parent": {"value": 114115.0, "unit": "CNY_million"},
+                                 "eps_basic": {"value": 14.2, "unit": "CNY/share"}}}],
         "gaps": ["upstream did not provide a disclosure date"],
     }
 
@@ -47,6 +48,7 @@ class FakeSources:
                 "indicators": {"mas": {"ma5": 343.2, "ma20": 381.0}, "ma_alignment": "空头排列",
                                "macd": {"dif": -17.99, "dea": -14.49, "bar": -7.0},
                                "rsi": {"rsi6": 57.03, "rsi14": 17.83},
+                               "volume": {"latest": 35_593_034, "ma20": 28_000_000, "ratio": 1.3},
                                "boll": {"upper": 441.91, "mid": 381.0, "lower": 320.09, "width": 31.0}},
                 "data_gaps": ["pe"]}
 
@@ -147,6 +149,18 @@ def test_health_text_reports_version_and_dates():
     assert "2026-09-30" in text
 
 
+def test_report_snapshot_facts_separate_quote_close_and_financial_coverage():
+    snapshot = _snapshot(price=357.2)
+    data = snapshot["symbols"]["00700"]
+    records = data["fundamentals"]["records"]
+    records.append({**records[0], "disclosed_at": "2026-10-25"})
+    facts, = data_mod.report_snapshot_facts(snapshot, ["00700"])
+    assert facts["quote"]["price"] == 357.2
+    assert facts["quote"]["observed_at"] == "2026-11-27T16:09:04+08:00"
+    assert facts["latest_daily_close"] == {"price": 352.0, "trade_date": "2026-11-27"}
+    assert facts["financial_disclosure"] == {"total": 2, "with_date": 1}
+
+
 def test_seed_evidence_covers_quote_bars_and_financials():
     rows = data_mod.seed_evidence(_snapshot())
     ids = {row["id"] for row in rows}
@@ -154,6 +168,9 @@ def test_seed_evidence_covers_quote_bars_and_financials():
     assert any(identifier.endswith("QUOTE") for identifier in ids)
     assert any(identifier.endswith("MA") for identifier in ids)
     assert any(identifier.endswith("FIN-0") for identifier in ids)
+    volume = next(row for row in rows if row["id"].endswith("-VOLUME"))
+    assert "ma20 28000000" in volume["claim"] and "ratio" not in volume["claim"]
+    assert "eps_basic 14.2 CNY/share" in next(row["claim"] for row in rows if row["id"].endswith("FIN-0"))
     assert {"price_action", "financials", "risk"} <= categories
     assert all(row.get("as_of") for row in rows)
 

@@ -14,6 +14,13 @@ function dshSchema(schema) {
   // The DSH SDK validates a JSON Schema subset. The engine enforces the full
   // contract, including lengths, counts and bounds, before accepting an artifact.
   const { minimum, maximum, minLength, maxLength, minItems, maxItems, ...supported } = schema;
+  const limits = [
+    supported.description,
+    minItems > 0 ? "至少 " + minItems + " 项。" : "",
+    maxItems !== undefined ? "最多 " + maxItems + " 项。" : "",
+    maxLength !== undefined ? "最多 " + maxLength + " 个字符。" : "",
+  ].filter(Boolean);
+  if (limits.length) supported.description = limits.join(" ");
   if (supported.properties) supported.properties = Object.fromEntries(
     Object.entries(supported.properties).map(([key, value]) => [key, dshSchema(value)]));
   if (supported.items) supported.items = dshSchema(supported.items);
@@ -53,7 +60,7 @@ function scopedTools(agentCtx, ctx, initialTask, current) {
   });
   agentCtx.tools.register(defineTool({
     name: "desk_evidence_register",
-    description: "登记一条来自现有证据的分析或推导，source_ids 必须是本任务资料中的真实证据号。",
+    description: "登记需要单独追溯的新推导，返回证据 ID。既有事实可直接引用；source_ids 使用已登记的证据号。",
     parameters: {
       title: { type: "string", required: true },
       claim: { type: "string", required: true },
@@ -61,18 +68,25 @@ function scopedTools(agentCtx, ctx, initialTask, current) {
       source_ids: { type: "array", items: { type: "string" }, required: true },
     },
     output: jsonOutput,
-    execute: (evidence, exec) => current().send("evidence", { evidence }, exec.signal),
+    async execute(evidence, exec) {
+      const response = await current().send("evidence", { evidence }, exec.signal);
+      return { ok: response.ok, evidence: { id: response.evidence.id } };
+    },
   }));
   if (initialTask.read_sources) {
     agentCtx.tools.register(defineTool({
       name: "desk_read",
-      description: "按 ID 读取本任务证据、上游工件原文或冻结数据。使用任务资料列出的 ID。",
-      parameters: { id: { type: "string", required: true } },
+      description: "按 ID 读取缺少的证据、工件原文或冻结数据。回读 DATA 时可选一个数据部分。",
+      parameters: {
+        id: { type: "string", required: true },
+        section: { type: "string", enum: ["quote", "bars", "indicators", "fundamentals"],
+          description: "仅对 DATA ID 使用。省略可读取完整快照。" },
+      },
       output: jsonOutput,
-      execute: ({ id }, exec) => current().send("read", { id }, exec.signal),
+      execute: (request, exec) => current().send("read", request, exec.signal),
     }));
   }
-  if (initialTask.search_budget > 0) {
+  if (initialTask.search_budget > 0 || initialTask.shared_search) {
     const web = ctx.web;
     agentCtx.tools.register(defineTool({
       name: "desk_search",
@@ -173,9 +187,11 @@ export async function runTask(ctx, client, cycleId, task, sessions = new Map()) 
   const status = { accepted: false, rejection: "", nudged: false, searches: [] };
   session.active = { task, send, meter, status };
   let agentError = "";
+  let malformedResponse = false;
   const stopErrors = ctx.on("agent/error", event => {
     if (event.agent !== agent) return;
     const code = String(event.error?.code || event.error?.cause?.code || "");
+    malformedResponse = code === "MALFORMED_RESPONSE";
     agentError = /credential/i.test(code)
       ? "Model credentials unavailable or invalid. Configure the Desk credential source."
       : "Model request failed" + (/^[A-Z0-9_]+$/.test(code) ? " (" + code + ")" : "");
@@ -194,12 +210,14 @@ export async function runTask(ctx, client, cycleId, task, sessions = new Map()) 
       : task.prompt;
     agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text: prompt }] }));
     await agent.whenIdle();
-    if (!status.accepted && !agentError) {
+    if (!status.accepted && (!agentError || malformedResponse)) {
       const { rejection } = status;
       status.nudged = true;
-      const text = rejection
-        ? "上次工件未通过校验。按以下字段和原因修正原工件，再调用 desk_submit_artifact：" + rejection
-        : "请用 desk_submit_artifact 提交你刚完成的结论，按工具字段提交完整工件。";
+      const text = malformedResponse
+        ? "上次工具参数无法解析。请用合法 JSON 重新提交本任务工件；字符串内引用短语时使用中文引号「」。"
+        : rejection
+          ? "上次工件未通过校验。按以下字段和原因修正原工件，再调用 desk_submit_artifact：" + rejection
+          : "请用 desk_submit_artifact 提交你刚完成的结论，按工具字段提交完整工件。";
       agent.followup(createUserMessage({
         source: { kind: "user" },
         content: [{ type: "text", text }],

@@ -2214,5 +2214,41 @@
   "ui.desk.rules.hint": {
     "zh": "规则数据化：改规则文件后点重载即可生效，进行中的轮次锁定旧版本。",
     "en": "Rules are data: edit the rule files and reload; in-flight cycles stay on the pinned version."
+  },
+  "ui.desk.mode.serial.lead": {
+    "zh": "串行 Lead（试用）",
+    "en": "Serial Lead (trial)"
+  },
+  "ui.desk.snapshot.facts": {
+    "zh": "冻结数据口径",
+    "en": "Frozen snapshot"
+  },
+  "ui.desk.snapshot.quote": {
+    "zh": "快照报价",
+    "en": "Snapshot quote"
+  },
+  "ui.desk.snapshot.daily.close": {
+    "zh": "最近日线收盘",
+    "en": "Latest daily close"
+  },
+  "ui.desk.snapshot.disclosure": {
+    "zh": "有披露日期的财报",
+    "en": "Reports with disclosure dates"
+  },
+  "ui.desk.max.buy.price": {
+    "zh": "最高买入成交价",
+    "en": "Maximum buy price"
+  },
+  "ui.desk.independent.review": {
+    "zh": "独立风控意见",
+    "en": "Independent risk review"
+  },
+  "ui.desk.review.supported": {
+    "zh": "支持原提案",
+    "en": "Supports the proposal"
+  },
+  "ui.desk.review.objected": {
+    "zh": "对原提案有异议",
+    "en": "Raises objections"
   }
 }

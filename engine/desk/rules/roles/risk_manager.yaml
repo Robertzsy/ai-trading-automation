@@ -3,8 +3,8 @@ group: risk
 goal: 按风险预算裁决三方意见，修订决策清单
 tools: [desk_read, desk_submit_artifact]
 artifact: risk_review
-evidence_min: {"total": 4, "categories": {"decision": 3}}
+evidence_min: {total: 4}
 search_budget: 0
 output_hint: {"max_words": 600}
 forbidden: [submit_decisions, subagent_fork, edit, write, bash]
-notes: 以授权书、可核验数据和组合边界裁决仓位。硬否决需写明具体证据、适用动作与理由。
+notes: 以授权书、可核验数据和组合边界裁决仓位。硬否决需写明具体证据、适用动作与理由。约定最高买入成交价时，按标的报价币种填写 constraints 对应标的的 max_buy_price。

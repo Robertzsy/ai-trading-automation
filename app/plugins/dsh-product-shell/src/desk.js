@@ -149,23 +149,46 @@ function DeskReport({ cycleId, complete }) {
     setReport(null);
     setError("");
     deskFetch("/report?cycle_id=" + encodeURIComponent(cycleId), { signal: controller.signal })
-      .then(payload => { if (!controller.signal.aborted) setReport(payload.final_decision); })
+      .then(payload => { if (!controller.signal.aborted) setReport(payload); })
       .catch(failure => { if (!controller.signal.aborted) setError(String(failure?.message ?? failure)); });
     return () => controller.abort();
   }, [cycleId, complete]);
   if (error) return h("div", { role: "alert" }, error);
-  if (!report || !complete) return h("div", { className: "ia-empty" }, tr("ui.desk.empty"));
+  const final = report?.final_decision;
+  if (!final || !complete) return h("div", { className: "ia-empty" }, tr("ui.desk.empty"));
+  const facts = report.snapshot_facts ?? [];
+  const independent = report.independent_reviews ?? [];
+  const price = (value, currency, date) => value == null ? "—"
+    : [value, currency, date].filter(item => item != null && item !== "").join(" ");
   return h("section", { className: "ia-an-panel" },
     h("h3", null, tr("ui.desk.report")),
-    h("p", { style: { whiteSpace: "pre-wrap" } }, report.summary),
-    h("ul", null, ...(report.decisions ?? []).map((row, index) =>
+    facts.length ? h("section", null, h("h4", null, tr("ui.desk.snapshot.facts")),
+      h("ul", null, ...facts.map(row => {
+        const { quote, latest_daily_close: daily, financial_disclosure: disclosure } = row;
+        return h("li", { key: row.symbol },
+          h("strong", null, row.symbol),
+          h("div", null, tr("ui.desk.snapshot.quote") + " · " +
+            price(quote.price, row.currency, quote.observed_at || quote.trade_date)),
+          h("div", null, tr("ui.desk.snapshot.daily.close") + " · " +
+            price(daily.price, row.currency, daily.trade_date)),
+          h("div", null, tr("ui.desk.snapshot.disclosure") + " · " +
+            (disclosure.total ? disclosure.with_date + "/" + disclosure.total : "—")));
+      }))) : null,
+    h("p", { style: { whiteSpace: "pre-wrap" } }, final.summary),
+    h("ul", null, ...(final.decisions ?? []).map((row, index) =>
       h("li", { key: row.symbol ?? index },
         h("strong", null, [row.symbol, row.action, Number.isFinite(row.target_weight)
           ? (row.target_weight * 100).toFixed(1) + "%" : ""].filter(Boolean).join(" · ")),
+        Number.isFinite(row.max_buy_price) ? h("div", null, tr("ui.desk.max.buy.price") + " · " +
+          price(row.max_buy_price, facts.find(item => item.symbol === row.symbol)?.currency)) : null,
         row.reason ? h("div", null, row.reason) : null,
         row.falsify ? h("div", { className: "ia-an-note" }, row.falsify) : null))),
-    ...(report.falsify_conditions ?? []).map((item, index) =>
-      h("p", { className: "ia-an-note", key: index }, item)));
+    ...(final.falsify_conditions ?? []).map((item, index) =>
+      h("p", { className: "ia-an-note", key: index }, item)),
+    independent.length ? h("section", null, h("h4", null, tr("ui.desk.independent.review")),
+      ...independent.map(row => h("div", { key: row.artifact_id },
+        h("strong", null, tr(row.artifact.approved ? "ui.desk.review.supported" : "ui.desk.review.objected")),
+        h("p", null, row.artifact.assessment)))) : null);
 }
 
 function DeskRules({ rules, onReload, reloading }) {
@@ -308,7 +331,8 @@ function DeskPanel({ cycleId }) {
           h("select", { value: executionMode, "aria-label": tr("ui.desk.execution.mode"),
             onChange: event => setExecutionMode(event.target.value), disabled: changing },
             h("option", { value: "task_sessions" }, tr("ui.desk.mode.task.sessions")),
-            h("option", { value: "lead_session" }, tr("ui.desk.mode.lead.session"))),
+            h("option", { value: "lead_session" }, tr("ui.desk.mode.lead.session")),
+            h("option", { value: "serial_lead" }, tr("ui.desk.mode.serial.lead"))),
           h("button", { className: "ia-an-btn", type: "submit", disabled: changing }, tr("ui.start.analysis"))),
         h(DeskCycleList, { cycles, selected, onSelect: selectCycle }))),
     h("main", { className: "ia-research-workspace" },

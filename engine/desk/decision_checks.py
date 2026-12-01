@@ -4,6 +4,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from engine.trading.prices import normalize_buy_limit
+
 ACTIONS = ("BUY", "SELL", "HOLD", "WATCH")
 _PERCENT_LIMITS = (
     "max_position_pct", "max_total_position_pct", "min_cash_reserve_pct",
@@ -114,6 +116,23 @@ def check_decisions(artifact: dict, symbols: list[str], snapshot: dict, mandate:
     return failures
 
 
+def check_reviewed_allocation(decisions: list[dict], accepted: list[dict]) -> list[str]:
+    changes = [row for row in decisions if row["action"] in ("BUY", "SELL")]
+    if not changes:
+        return []
+    if not any(row["name"] == "risk_view" for row in accepted):
+        return ["allocation changes require an accepted independent risk view"]
+    draft = next(row["artifact"] for row in accepted if row["name"] == "portfolio_draft")
+    reviewed = {(row["symbol"], row["action"]): row["target_weight"] for row in draft["decisions"]}
+    failures = []
+    for row in changes:
+        bound = reviewed.get((row["symbol"], row["action"]))
+        direction = 1 if row["action"] == "BUY" else -1
+        if bound is None or direction * (row["target_weight"] - bound) > _TOLERANCE:
+            failures.append(f"{row['symbol']} {row['action']} exceeds the independently reviewed proposal")
+    return failures
+
+
 def check_risk(artifact: dict, symbols: list[str]) -> list[str]:
     constraints = artifact["constraints"]
     if sorted(row["symbol"] for row in constraints) != sorted(symbols):
@@ -122,6 +141,11 @@ def check_risk(artifact: dict, symbols: list[str]) -> list[str]:
     for row in constraints:
         if row["min_target_weight"] > row["max_target_weight"] or not row["allowed_actions"]:
             failures.append(f"{row['symbol']} has contradictory risk constraints")
+        if "max_buy_price" in row:
+            try:
+                normalize_buy_limit(row["max_buy_price"])
+            except ValueError as error:
+                failures.append(f"{row['symbol']}: {error}")
     for veto in artifact["hard_vetoes"]:
         if veto["symbol"] not in symbols:
             failures.append(f"hard veto references an unresearched symbol {veto['symbol']}")

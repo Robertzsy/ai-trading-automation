@@ -25,6 +25,7 @@ from zoneinfo import ZoneInfo
 from engine.atomic_write import write_text_atomic
 from engine.config import cfg
 from engine.paths import runtime_dir
+from engine.trading.prices import normalize_buy_limit
 
 logger = logging.getLogger("ai-trading-automation.decisions")
 AUDIT_DIR = runtime_dir() / "trading" / "audit"
@@ -90,14 +91,17 @@ def _normalize_decisions(raw: Any) -> List[Dict[str, Any]]:
             confidence = float(confidence)
         except (TypeError, ValueError):
             confidence = 0.0
-        decisions.append({
+        decision = {
             "symbol": symbol,
             "action": action,
             "target_weight": min(1.0, max(0.0, target_weight)),
             "confidence": min(1.0, max(0.0, confidence)),
             "reason": str(item.get("reason", ""))[:500],
             "decision_id": f"dsh-{index + 1}",
-        })
+        }
+        if action == "BUY" and "max_buy_price" in item:
+            decision["max_buy_price"] = normalize_buy_limit(item["max_buy_price"])
+        decisions.append(decision)
     return decisions
 
 
@@ -160,7 +164,7 @@ def decision_fingerprint(market: str, decisions: Any) -> str:
     """Canonical content fingerprint of one logical submission.
 
     Engine-computed over the normalized decision shape (symbol/action/
-    weight/confidence), sorted by symbol so harmless reordering does not
+    weight/confidence and buy price limit when supplied), sorted by symbol so harmless reordering does not
     change the identity. Both the analysis run's ready state and the
     submission claim store this value; a mismatch is always rejected.
     """
@@ -176,6 +180,7 @@ def decision_fingerprint(market: str, decisions: Any) -> str:
                     "action": item["action"],
                     "target_weight": round(float(item.get("target_weight", 0)), 6),
                     "confidence": round(float(item.get("confidence", 0)), 6),
+                    **({"max_buy_price": item["max_buy_price"]} if "max_buy_price" in item else {}),
                 }
                 for item in normalized
             ),
@@ -246,14 +251,15 @@ def submit_decisions(
         fingerprint = decision_fingerprint(market, decisions)
     except ValueError as exc:
         with _idempotency_lock:
-            _write_idempotency(dedupe_key, {
-                "status": "rejected",
-                "market": market,
-                "label": label,
-                "fingerprint": "",
-                "error": str(exc)[:1000],
-                "rejected_at": current.isoformat(timespec="seconds"),
-            })
+            if _read_idempotency(dedupe_key) is None:
+                _write_idempotency(dedupe_key, {
+                    "status": "rejected",
+                    "market": market,
+                    "label": label,
+                    "fingerprint": "",
+                    "error": str(exc)[:1000],
+                    "rejected_at": current.isoformat(timespec="seconds"),
+                })
         raise
 
     def progress(message: str) -> None:

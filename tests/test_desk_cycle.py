@@ -52,10 +52,12 @@ def output_for(task, ids, *, followup=False, blocked=False):
         values = {"symbols": cycle["symbols"], "roles": ROLES, "risks": [], "open_questions": [],
                   "briefs": [{"goal": "fixture"}]}
     elif name == "research_note":
+        facts = [{"claim": "fixture source", "as_of": cycle["as_of"], "evidence_id": ids[0]}] if ids else []
         values = {"stance": "neutral", "confidence": 0.8, "summary": "fixture study",
-                  "facts": [{"claim": f"fixture {index}", "as_of": cycle["as_of"], "evidence_id": ids[0]}
-                            for index in range(3)],
-                  "counter_evidence": ["opinions may differ"], **evidence}
+                  "facts": facts, "counter_evidence": ["opinions may differ"], **evidence}
+        if not facts:
+            values.update(stance="unknown", confidence=0, summary="Research gap: no dated reporting",
+                          gaps=["No dated reporting"])
     elif name == "review_note":
         values = {"per_role": [], "conflicts": ["material data gap"] if blocked else [],
                   "followups": [{"role": ROLES[0], "question": "Check the lower bound"}] if followup else [],
@@ -105,6 +107,13 @@ class RoleHost:
         role = task["metadata"]["role"]
         minimum = self.rules.roles[role]["evidence_min"]
         source = "EV-DATA-" + (task["symbol"] or SYMBOLS[0]) + "-QUOTE"
+        if role == "lead" and ":research_note:" in task["task_id"]:
+            return [source]
+        if role in ROLES:
+            if role == "news_analyst":
+                rows = self.request("/evidence?cycle_id=" + cycle_id)["evidence"]
+                return [row["id"] for row in rows if row["symbol"] == task["symbol"] and row["kind"] == "search_excerpt"]
+            return [source]
         if not task["symbol"]:
             # Portfolio-level evidence may need to survive a blocked first symbol.
             source = read_task(task)["evidence"][0]["id"]
@@ -195,7 +204,7 @@ def harness(tmp_path, monkeypatch):
         thread.join(2)
 
 
-def wait_for(request, cycle_id, statuses=("completed",), timeout=8):
+def wait_for(request, cycle_id, statuses=("completed",), timeout=20):
     deadline = time.monotonic() + timeout
     while True:
         value = request(f"/status?cycle_id={cycle_id}")
@@ -222,12 +231,27 @@ def test_two_symbols_preserve_both_debate_rounds_and_retry_only_missing_role(har
     harness.host.fail = skip_first
     harness.host.request_followup = True
     read_checks = []
+    research_checks = []
 
     def check_sources(task, payload):
         data = read_task(task)
+        identity = {key: payload[key] for key in ("cycle_id", "task_id", "attempt_id")}
+        if data["task"]["name"] == "research_note" and task["symbol"] == "00700":
+            detail = harness.request("/read", {**identity, "id": "DATA:00700", "section": "quote"})
+            assert list(detail["data"]) == ["quote"] and detail["data"]["quote"]["price"] == 100
+            harness.request("/read", {**identity, "id": "DATA:00005", "section": "quote"}, code=404)
+            if data["task"]["turn"] == "research":
+                assert "portfolio" not in data and "mandate" not in data["cycle"]
+                assert "rows" not in data["data"].get("bars", {})
+                if data["task"]["role"] == "news_analyst":
+                    valid_gap = payload["artifact"]
+                    unsupported = dict(valid_gap, stance="bullish")
+                    receipt = harness.request("/artifact", {**identity, "artifact": unsupported})
+                    assert not receipt["accepted"]
+                    assert any(error["code"] == "missing_research_basis" for error in receipt["errors"])
+            research_checks.append(task["task_id"])
         if data["task"]["name"] != "debate_round" or data["task"]["round"] != 2 or task["symbol"] != "00700":
             return
-        identity = {key: payload[key] for key in ("cycle_id", "task_id", "attempt_id")}
         own = harness.request("/read", {**identity, "id": "DATA:00700"})
         assert own["data"]["quote"]["price"] == 100
         harness.request("/read", {**identity, "id": "DATA:00005"}, code=404)
@@ -257,6 +281,7 @@ def test_two_symbols_preserve_both_debate_rounds_and_retry_only_missing_role(har
     assert len([row for row in artifacts if row["name"] == "research_note" and row["revision"]]) == 2
     assert {row["id"] for row in status["tasks"] if row["attempts"] == 2} == {missed}
     assert len(read_checks) == 2
+    assert len(research_checks) == 5
     risk_views = [task for task in harness.host.assignments if read_task(task)["task"]["name"] == "risk_view"]
     assert len(risk_views) == 3
     assert len({task["prompt"].split(',"task":', 1)[0] for task in risk_views}) == 1
@@ -459,7 +484,7 @@ def test_real_dsh_role_host_runs_a_two_symbol_offline_cycle(harness, sdk_bridge,
     finished = wait_for(harness.request, cid, ("completed", "failed", "escalated"), timeout=55)
     assert finished["cycle"]["status"] == "completed", finished["errors"]
     assert len(finished["tasks"]) == 29 and all(row["attempts"] == 1 for row in finished["tasks"])
-    assert finished["usage"]["by_channel"]["model"]["requests"] == 36
+    assert finished["usage"]["by_channel"]["model"]["requests"] == 38
     assert finished["usage"]["by_channel"]["search"]["requests"] == 2, harness.desk.events(cid)[0][-15:]
     assert finished["usage"]["native_searches_reported"] == 2
     assert finished["usage"]["cache_hit_pct"] == 70
@@ -471,10 +496,9 @@ def test_real_dsh_role_host_runs_a_two_symbol_offline_cycle(harness, sdk_bridge,
     assert {row["task_id"] for row in diagnostics if row["nudged"]} == {
         "plan:_:lead:cycle_plan:0:0", "final:_:final_manager:final_decision:0:0",
     }
-    searches = next(row["searches"] for row in diagnostics if row["searches"])
-    assert [(row["outcome"], row["metered"]) for row in searches] == [
-        ("found", True), ("empty", True), ("failed", False),
-    ]
+    searches = {row["task_id"].split(":")[1]: [(item["outcome"], item["metered"]) for item in row["searches"]]
+                for row in diagnostics if row["searches"]}
+    assert searches == {"00700": [("found", True), ("failed", False)], "00005": [("empty", True)]}
     if mode == "lead_session":
         sessions = {row["task_id"]: row["session_id"] for row in events if row["type"] == "task_session"}
         lead = {session for task, session in sessions.items()
@@ -491,6 +515,111 @@ def test_real_dsh_role_host_runs_a_two_symbol_offline_cycle(harness, sdk_bridge,
             for side in ("bull", "bear"):
                 assert sessions[f"debate:{symbol}:{side}:debate_round:1:0"] == sessions[f"debate:{symbol}:{side}:debate_round:2:0"]
     assert sdk_bridge._process is None
+
+
+def test_serial_lead_delegates_material_gaps_and_allocation_changes(harness):
+    harness.host.request_followup = True
+
+    def propose_allocation(task, payload):
+        spec = read_task(task)["task"]
+        if spec["name"] == "portfolio_draft":
+            proposal = payload["artifact"]
+            proposal["decisions"][0].update(action="BUY", target_weight=0.05)
+            proposal.update(cash_pct=0.95, turnover_pct=0.05)
+        elif spec["name"] == "risk_review":
+            assert any(row["name"] == "risk_view" for row in read_task(task)["upstream"])
+            original = payload["artifact"]
+            oversized = {**original,
+                         "decisions": [{**original["decisions"][0], "action": "BUY", "target_weight": 0.08}],
+                         "constraints": [{**original["constraints"][0], "allowed_actions": ["BUY", "WATCH"],
+                                          "max_target_weight": 0.08}],
+                         "hard_vetoes": []}
+            receipt = harness.request("/artifact", {**payload, "artifact": oversized})
+            assert any("exceeds the independently reviewed proposal" in row["message"] for row in receipt["errors"])
+
+    harness.host.check = propose_allocation
+    cid = start(harness, "cyc-serial-triggers", symbols=["00700"], execution_mode="serial_lead")["cycle_id"]
+    status = wait_for(harness.request, cid)
+    assert status["cycle"]["debate_rounds"] == 0
+    assert len(status["tasks"]) == 10
+    events, _ = harness.desk.events(cid)
+    assert sum(event["type"] == "independent_risk_queued" for event in events) == 1
+    specialist = [task for task in harness.host.assignments if task["session_key"] is None]
+    assert {read_task(task)["task"]["role"] for task in specialist} == {"technical_analyst", "risk_conservative"}
+    assert any(row["role"] == "technical_analyst" and row["revision"] == 1 and row["turn"] == "review"
+               for row in harness.desk.artifacts(cid))
+    report = harness.request("/report?cycle_id=" + cid)
+    assert report["final_decision"]["decisions"][0]["action"] == "WATCH"
+    assert report["snapshot_facts"][0]["quote"]["price"] == 100
+    assert [row["role"] for row in report["independent_reviews"]] == ["risk_conservative"]
+
+
+def test_desk_buy_report_carries_the_limit_from_accepted_risk(harness):
+    def set_buy(task, payload):
+        name = read_task(task)["task"]["name"]
+        artifact = payload["artifact"]
+        if name == "portfolio_draft":
+            artifact.update(cash_pct=0.95, turnover_pct=0.05)
+        elif name == "risk_review":
+            artifact["hard_vetoes"] = []
+            artifact["constraints"][0].update(allowed_actions=["BUY"], max_target_weight=0.05, max_buy_price=0)
+        if name not in {"portfolio_draft", "risk_review", "final_decision"}:
+            return
+        artifact["decisions"][0].update(action="BUY", target_weight=0.05)
+        if name == "risk_review":
+            rejected = harness.request("/artifact", payload)
+            assert any("max_buy_price" in error["message"] for error in rejected["errors"])
+            artifact["constraints"][0]["max_buy_price"] = 100
+        if name == "final_decision":
+            artifact["decisions"][0]["max_buy_price"] = 101
+            rejected = harness.request("/artifact", payload)
+            assert any(error["path"] == "decisions/0/max_buy_price" for error in rejected["errors"])
+            del artifact["decisions"][0]["max_buy_price"]
+
+    harness.host.check = set_buy
+    cid = start(harness, "cyc-desk-buy-limit", symbols=["00700"], execution_mode="serial_lead")["cycle_id"]
+    status = wait_for(harness.request, cid)
+    assert status["cycle"]["status"] == "completed", status["errors"]
+    report = harness.request("/report?cycle_id=" + cid)
+    decision, = report["final_decision"]["decisions"]
+    assert decision["action"] == "BUY" and decision["max_buy_price"] == 100
+    accepted = next(row["artifact"] for row in harness.desk.artifacts(cid) if row["name"] == "final_decision")
+    assert "max_buy_price" not in accepted["decisions"][0]
+
+
+def test_real_dsh_serial_lead_keeps_one_session_without_delegation(harness, sdk_bridge, monkeypatch):
+    monkeypatch.setenv("ATA_DESK_FIXTURE_SERIAL_SEARCH", "1")
+    cid = start(harness, "cyc-dsh-serial", symbols=["00700"], execution_mode="serial_lead")["cycle_id"]
+    status = wait_for(harness.request, cid, ("completed", "failed", "escalated"), timeout=55)
+    assert status["cycle"]["status"] == "completed", status["errors"]
+    events, _ = harness.desk.events(cid)
+    assert not any(event["type"] == "independent_risk_queued" for event in events)
+    sessions = [event["session_id"] for event in events if event["type"] == "task_session"]
+    assert len(sessions) == 8 and len(set(sessions)) == 1
+    assert status["usage"]["by_channel"]["search"]["requests"] == 1
+    assert all(row["attempts"] == 1 for row in status["tasks"])
+
+
+def test_serial_lead_cannot_introduce_an_allocation_without_independent_review(harness):
+    errors = []
+
+    def bypass_portfolio_proposal(task, payload):
+        if read_task(task)["task"]["name"] != "risk_review":
+            return
+        original = payload["artifact"]
+        invalid = {**original,
+                   "decisions": [{**original["decisions"][0], "action": "BUY", "target_weight": 0.05}],
+                   "constraints": [{**original["constraints"][0], "allowed_actions": ["BUY", "WATCH"],
+                                    "max_target_weight": 0.05}],
+                   "hard_vetoes": []}
+        receipt = harness.request("/artifact", {**payload, "artifact": invalid})
+        assert not receipt["accepted"]
+        errors.extend(row["message"] for row in receipt["errors"])
+
+    harness.host.check = bypass_portfolio_proposal
+    cid = start(harness, "cyc-serial-bypass", symbols=["00700"], execution_mode="serial_lead")["cycle_id"]
+    wait_for(harness.request, cid)
+    assert "allocation changes require an accepted independent risk view" in errors
 
 
 def test_dsh_host_crash_retries_only_unfinished_tasks(harness, sdk_bridge):

@@ -1,10 +1,11 @@
 id: news_analyst
 group: research
 goal: 找出可能改变预期的近期事件，并核实时间与来源
-tools: [news_search, market_snapshot, desk_evidence_register, desk_submit_artifact]
+tools: [desk_read, desk_search, desk_evidence_register, desk_submit_artifact]
+snapshot_sections: [quote]
 artifact: research_note
-evidence_min: {"total": 6, "categories": {"event": 3, "source": 2, "risk": 1}}
+evidence_min: {total: 0}
 search_budget: 3
-output_hint: {"max_words": 700}
+output_hint: {max_words: 700}
 forbidden: [submit_decisions, subagent_fork, edit, write, bash]
-notes: 未确证日期不得当近期事实；模型摘要不得当原文；背景报道不算新事件
+notes: 聚焦会改变预期的近期事件，直接引用有日期的检索证据号。后续检索用于核查会改变判断的具体缺口。

@@ -100,6 +100,43 @@ def test_submit_decisions_executes_paper_fill_and_writes_artifacts(tmp_path):
     assert result["report"] == str(report)
 
 
+@pytest.mark.parametrize(("quote", "estimated", "fills"), [(99.80, 99.95, 1), (99.85, 100.00, 1), (100.00, 100.15, 0)])
+def test_submit_buy_limit_uses_rounded_fill_price(monkeypatch, tmp_path, quote, estimated, fills):
+    hk_config = {**CN_CONFIG, "trading": {**CN_CONFIG["trading"], "settlement": "T+0", "slippage": 0.0015}}
+    monkeypatch.setattr(decision_execution.cfg, "market_config", lambda market: hk_config)
+    monkeypatch.setitem(decision_execution.cfg.raw.setdefault("optimizer", {}), "default_symbols", {"hk": ["09990"]})
+    monkeypatch.setattr("engine.data.fetcher.snapshot", lambda _: {"realtime": {"price": quote}})
+    decision = {"symbol": "09990", "action": "BUY", "target_weight": 0.06, "confidence": 0.9, "max_buy_price": 100}
+    result = _submit("hk", decisions=[decision])
+    assert len(result["fills"]) == fills
+    audit = json.loads(Path(result["audit_file"]).read_text(encoding="utf-8"))
+    assert audit["decisions"][0]["max_buy_price"] == 100
+    stored = json.loads((tmp_path / "portfolio.json").read_text(encoding="utf-8"))["accounts"]["hk"]
+    if fills:
+        assert result["risk"]["orders"][0]["max_buy_price"] == 100
+        assert result["fills"][0]["price"] == estimated and result["fills"][0]["shares"] == 300
+        assert stored["holdings"][0]["shares"] == 300
+    else:
+        rejected, = result["rejected"]
+        assert rejected["reason_code"] == "BUY_PRICE_LIMIT_EXCEEDED"
+        assert rejected["estimated_fill_price"] == estimated and rejected["max_buy_price"] == 100
+        assert result["risk"]["orders"] == stored["holdings"] == stored["tradeHistory"] == []
+        assert stored["cash"] == 500000
+    assert _submit("hk", decisions=[decision])["duplicate"] is True
+
+
+def test_buy_limit_is_part_of_submission_identity(tmp_path):
+    decision = {"symbol": "600519", "action": "BUY", "target_weight": 0.05, "confidence": 0.9, "max_buy_price": 101}
+    first = _submit(decisions=[decision])
+    assert len(first["fills"]) == 1
+    for changed in ({**decision, "max_buy_price": 100}, {key: val for key, val in decision.items() if key != "max_buy_price"}):
+        with pytest.raises(ValueError, match="决策内容"):
+            _submit(decisions=[changed])
+    with pytest.raises(ValueError, match="max_buy_price"):
+        _submit(decisions=[{**decision, "max_buy_price": False}])
+    assert _submit(decisions=[decision])["fills"] == first["fills"]
+
+
 def test_submit_decisions_rejects_unknown_symbol(tmp_path):
     with pytest.raises(ValueError, match="超出允许池"):
         _submit(decisions=[{"symbol": "ZZZZZ", "action": "BUY", "target_weight": 0.1, "confidence": 0.9}])

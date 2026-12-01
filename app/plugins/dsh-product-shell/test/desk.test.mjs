@@ -18,6 +18,10 @@ test("research page exposes the desk tab and renders the desk panel", () => {
   assert.match(client, /tab === "desk" \? h\(DeskPanel/);
   assert.match(client, /function DeskPanel\(/);
   assert.match(client, /function DeskSection\(/);
+  assert.match(client, /value: "serial_lead"/);
+  assert.match(client, /report\.snapshot_facts/);
+  assert.match(client, /report\.independent_reviews/);
+  assert.match(client, /Number\.isFinite\(row\.max_buy_price\)/);
 });
 
 test("settings registers the desk rules section", () => {
@@ -31,7 +35,8 @@ test("product shell proxies /api/investment/desk to the engine", () => {
 });
 
 test("desk dictionaries define the view labels", () => {
-  for (const key of ["ui.desk", "ui.desk.timeline", "ui.desk.artifacts", "ui.desk.usage", "ui.desk.rules"]) {
+  for (const key of ["ui.desk", "ui.desk.timeline", "ui.desk.artifacts", "ui.desk.usage", "ui.desk.rules",
+    "ui.desk.mode.serial.lead", "ui.desk.snapshot.daily.close", "ui.desk.independent.review", "ui.desk.max.buy.price"]) {
     const matches = client.split('"' + key + '":').length - 1;
     assert.ok(matches >= 2, `${key} must exist in both dictionaries (found ${matches})`);
   }

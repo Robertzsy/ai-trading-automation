@@ -334,7 +334,7 @@ export function apply(ctx, config) {
       decisions: {
         type: "array",
         required: true,
-        description: "决策清单（每个决策带 symbol/action/target_weight/confidence/reason）",
+        description: "决策清单（每个决策带 symbol/action/target_weight/confidence/reason，BUY 可带 max_buy_price）",
         items: {
           type: "object",
           additionalProperties: true,
@@ -343,6 +343,7 @@ export function apply(ctx, config) {
             action: { type: "string", required: true, description: "BUY / SELL / HOLD" },
             target_weight: { type: "number", description: "目标仓位权重 0-1（引擎会重新计算并硬封顶）" },
             confidence: { type: "number", description: "置信度 0-1（低于授权书阈值会被拒绝）" },
+            max_buy_price: { type: "number", description: "可选的最高买入成交价，按证券报价币种填写正数，含滑点的成交价高于该值时跳过买入" },
             reason: { type: "string", description: "决策依据（写入审计与报告）" },
           },
         },

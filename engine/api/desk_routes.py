@@ -93,13 +93,7 @@ def handle_get(handler, path: str) -> bool:
             handler._send(200, {"ok": True, **desk.rules(section)})
             return True
         if path == "/api/desk/report":
-            status = desk.status(query.get("cycle_id", ""))
-            final = None
-            if status["cycle"]["status"] == "completed":
-                final = next((row["artifact"] for row in desk.artifacts(query.get("cycle_id", ""))
-                              if row["name"] == "final_decision"), None)
-            handler._send(200, {"ok": True, "cycle": status["cycle"], "final_decision": final,
-                               "data_quality": status["data_quality"], "errors": status["errors"]})
+            handler._send(200, {"ok": True, **desk.report(query.get("cycle_id", ""))})
             return True
     except Exception as error:  # noqa: BLE001 - the UI needs the message, not a traceback
         _send_error(handler, _status_for(error), error)

@@ -64,7 +64,7 @@ def _note(evidence_ids):
     return {
         "symbol": "00700", "market": "hk", "as_of": "2026-11-27", "role": "technical_analyst",
         "stance": "bullish", "confidence": 0.55, "summary": "结论：偏多；存在缺口：新闻时效。",
-        "facts": [{"claim": f"f{i}", "value": i, "source": "market_snapshot", "as_of": "2026-11-27",
+        "facts": [{"claim": f"f{i}", "as_of": "2026-11-27",
                    "evidence_id": evidence_ids[0]} for i in range(3)],
         "counter_evidence": ["跌破支撑转空"], "gaps": ["新闻时效"],
         "evidence_ids": evidence_ids,
@@ -115,5 +115,5 @@ def test_artifact_contract_exposes_required_fields_and_evidence_minimum():
     assert plan["additionalProperties"] is False
 
     final = service.contract("final_decision", "final_manager")
-    assert final["evidence_min"]["categories"]["decision"] == 4
+    assert final["evidence_min"] == {"total": 6}
     assert final["role"] == "final_manager"

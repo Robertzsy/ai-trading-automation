@@ -44,6 +44,11 @@ class OfflineAdapter extends LlmAdapter {
     this.counts.set(task.attempt_id, call);
     const inputs = JSON.parse(task.prompt.split("\n\n任务资料\n", 2)[1].split("\n\n角色要求\n", 1)[0]);
     const spec = inputs.task;
+    if (spec.name === "research_note" &&
+        (!tools.includes("desk_evidence_register") || !tools.includes("desk_read") ||
+         tools.includes("desk_search") !== (spec.role !== "technical_analyst"))) {
+      throw new Error("A research role does not have its configured source tools");
+    }
     if (task.session_key) {
       const schema = JSON.stringify(options.tools);
       if (this.schemas.has(task.session_key) && this.schemas.get(task.session_key) !== schema) {
@@ -55,7 +60,33 @@ class OfflineAdapter extends LlmAdapter {
         throw new Error("A continuing Desk session lost its conversation");
       }
     }
+    if (process.env.ATA_DESK_FIXTURE_SERIAL_SEARCH === "1" && spec.name === "research_note" && call === 1) {
+      yield* toolCall("desk_search", { query: "dated-result" });
+      return;
+    }
     if (process.env.ATA_DESK_FIXTURE_EXERCISE_TOOLS === "1") {
+      if (spec.role === "technical_analyst" && spec.symbol === "00700") {
+        const latestTool = () => JSON.parse(options.messages.filter(message => message.role === "tool").at(-1).content[0].text);
+        if (call === 1) {
+          yield* toolCall("desk_read", { id: "DATA:00700", section: "quote" });
+          return;
+        }
+        if (call === 2) {
+          const reply = latestTool();
+          if (Object.keys(reply.data).join(",") !== "quote" || reply.data.quote.price !== 100) {
+            throw new Error("A section read must return the requested source section");
+          }
+          yield* toolCall("desk_evidence_register", { title: "Fixture interpretation", claim: "Fixture interpretation",
+            category: "technical", source_ids: ["EV-DATA-00700-QUOTE"] });
+          return;
+        }
+        if (call === 3) {
+          const receipt = latestTool();
+          if (!receipt.ok || !receipt.evidence.id || Object.keys(receipt.evidence).join(",") !== "id") {
+            throw new Error("Registration should return the ID without echoing the source");
+          }
+        }
+      }
       if (spec.name === "cycle_plan" && call === 1) {
         yield* prose();
         return;
@@ -63,8 +94,12 @@ class OfflineAdapter extends LlmAdapter {
       if (spec.name === "cycle_plan" && !prompt.includes("提交你刚完成的结论")) {
         throw new Error("Expected the plan to be nudged in the same conversation");
       }
-      if (spec.role === "news_analyst" && spec.symbol === "00700" && call <= 3) {
-        yield* toolCall("desk_search", { query: ["dated-result", "late-result", "search-fault"][call - 1] });
+      if (spec.role === "news_analyst" && spec.symbol === "00700" && call <= 2) {
+        yield* toolCall("desk_search", { query: ["dated-result", "search-fault"][call - 1] });
+        return;
+      }
+      if (spec.role === "news_analyst" && spec.symbol === "00005" && call === 1) {
+        yield* toolCall("desk_search", { query: "late-result" });
         return;
       }
       if (spec.name === "final_decision" && call === 1) {

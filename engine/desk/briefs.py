@@ -38,6 +38,11 @@ def child_brief(role_rule: Dict[str, Any], cycle: Dict[str, Any], *,
     """Render the six-element brief for one child role."""
     role_id = role_rule.get("id")
     minimum = role_rule.get("evidence_min") or {}
+    quality = "引用能支持判断的证据 ID。说明影响判断的反证、数据缺口和量化口径。"
+    if minimum.get("total"):
+        quality += f"证据至少 {minimum['total']} 条。"
+    if minimum.get("categories"):
+        quality += f"分类下限 {minimum['categories']}。"
     lines: List[str] = [
         f"你是本轮分析台的执行角色 {role_id}。",
         "",
@@ -46,9 +51,7 @@ def child_brief(role_rule: Dict[str, Any], cycle: Dict[str, Any], *,
         "输入：本轮共享证据已加载在你的上下文里。允许引用的证据 id："
         + ("、".join(evidence_ids) if evidence_ids else "（无，先用工具取证并登记）"),
         f"必交工件：{role_rule.get('artifact')}（字段以 desk_submit_artifact 的校验结果为准）",
-        "质量要求："
-        f"证据至少 {minimum.get('total', 0)} 条；分类下限 {minimum.get('categories') or {}}；"
-        "结论先行，必须给最强反证与数据缺口；单位/币种/日期/窗口必须写明。",
+        "质量要求：" + quality,
         f"预算：最多补查 {role_rule.get('search_budget', 0)} 次；输出约 "
         f"{(role_rule.get('output_hint') or {}).get('max_words', 800)} 字以内。",
         f"禁止：{'、'.join(role_rule.get('forbidden') or ['提交决策', '再派子代理', '改文件'])}。",

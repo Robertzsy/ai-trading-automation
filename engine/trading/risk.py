@@ -5,6 +5,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Mapping, Sequence
 
+from .prices import buy_limit_rejection, paper_fill_price
+
 
 @dataclass(frozen=True)
 class ProposedOrder:
@@ -17,9 +19,13 @@ class ProposedOrder:
     reason: str
     decision_id: str
     protection_stage: str = ""
+    max_buy_price: float | None = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        order = asdict(self)
+        if self.max_buy_price is None:
+            order.pop("max_buy_price")
+        return order
 
 
 def _quantity(holding: Mapping[str, Any]) -> int:
@@ -266,6 +272,15 @@ def build_orders(
             rejected.append({"decision": dict(decision), "reason": "账户达到最大回撤阈值，禁止新增风险"})
             continue
 
+        max_buy_price = None
+        if action == "BUY" and "max_buy_price" in decision:
+            max_buy_price = decision["max_buy_price"]
+            estimated = paper_fill_price(price, action, market_config.get("trading", {}))
+            rejection = buy_limit_rejection(max_buy_price, estimated)
+            if rejection:
+                rejected.append({"decision": dict(decision), **rejection})
+                continue
+
         desired_value = abs(delta) if forced and action == "SELL" else min(
             abs(delta), max_order_value, max(0.0, max_cycle_turnover - turnover)
         )
@@ -290,6 +305,7 @@ def build_orders(
             reason=reason,
             decision_id=decision_id,
             protection_stage=str(decision.get("protection_stage", ""))[:64],
+            max_buy_price=max_buy_price,
         ))
         turnover += value
         if action == "BUY":

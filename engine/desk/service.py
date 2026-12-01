@@ -17,7 +17,10 @@ from engine.runtime_lock import ProcessLease
 from . import budget, events, protocol, storage, teams
 from .artifacts import EvidenceRegistry
 from .bridge import DeskBridge, collect_snapshot, engine_address
-from .data import MARKET_ZONE, health, health_text, load_rules as load_data_rules, market_datetime, seed_evidence, symbol_code
+from .data import (
+    MARKET_ZONE, health, health_text, load_rules as load_data_rules, market_datetime,
+    report_snapshot_facts, seed_evidence, symbol_code,
+)
 from .decision_checks import mandate_ratios
 from .driver import Driver
 from .rules import Rules, RuleStore
@@ -27,7 +30,7 @@ from .validation import validate_submission
 logger = logging.getLogger(__name__)
 ACTIVE = ("queued", "preparing", "running", "cancelling")
 RECOVERABLE = {"failed", "interrupted", "escalated"}
-DESK_EXECUTION_MODES = ("task_sessions", "lead_session")
+DESK_EXECUTION_MODES = ("task_sessions", "lead_session", "serial_lead")
 
 
 class DeskService:
@@ -92,6 +95,8 @@ class DeskService:
             raise ValueError("invalid desk execution_mode")
         if debate_rounds is not None and (type(debate_rounds) is not int or debate_rounds not in (1, 2)):
             raise ValueError("debate_rounds must be 1 or 2")
+        if execution_mode == "serial_lead" and debate_rounds is not None:
+            raise ValueError("serial_lead integrates opposing arguments into the verdict and has no fixed debate rounds")
         if submit:
             raise ValueError("this desk version creates analysis-only cycles")
         if mandate is not None and not isinstance(mandate, dict):
@@ -131,6 +136,8 @@ class DeskService:
             if storage.load_state(cycle_id):
                 raise Conflict("cycle_id belongs to a historical analysis")
             frozen = self._frozen_rules()
+            if execution_mode == "serial_lead":
+                debate_rounds = 0
             if debate_rounds is not None and debate_rounds != frozen["rules"]["teams"]["debate"]["rounds"]:
                 frozen["rules"]["teams"]["debate"]["rounds"] = debate_rounds
                 frozen["rules"]["version"] = digest(frozen["rules"])[:16]
@@ -259,7 +266,9 @@ class DeskService:
                 normalized = EvidenceRegistry().add({**evidence, "cycle_id": cycle_id})
                 self.store.put_evidence(db, cycle_id, normalized)
             if research_symbols:
-                self.store.put_tasks(db, cycle_id, protocol.compile_tasks(rules, research_symbols))
+                self.store.put_tasks(db, cycle_id, protocol.compile_tasks(
+                    rules, research_symbols, serial_lead=state.get("execution_mode") == "serial_lead",
+                ))
             self.store.event(db, cycle_id, "data_prepared", data_version=state["data_version"],
                              blocked_symbols=state["blocked_symbols"])
         if not research_symbols:
@@ -400,6 +409,9 @@ class DeskService:
                            " WHERE cycle_id = ? AND id = ?", (serialized, encode(receipt), cycle_id, task["id"]))
                 if spec["name"] == "review_note":
                     self._apply_review(db, cycle_id, state, spec, artifact)
+                elif (spec["name"] == "portfolio_draft" and state.get("execution_mode") == "serial_lead"
+                      and any(row["action"] in {"BUY", "SELL"} for row in artifact["decisions"])):
+                    self._queue_independent_risk(db, cycle_id)
                 self.store.event(db, cycle_id, "artifact_committed", task_id=task["id"], turn=spec["turn"],
                                  role=spec["role"], symbol=spec["symbol"], round=spec["round"], name=spec["name"],
                                  attempt_id=task["attempt_id"])
@@ -448,6 +460,20 @@ class DeskService:
                 db.execute("UPDATE tasks SET spec = ? WHERE cycle_id = ? AND id = ?",
                            (encode(updated), cycle_id, task["id"]))
 
+    def _queue_independent_risk(self, db, cycle_id):
+        rows = self.store.task_rows(db, cycle_id)
+        task = next(row for row in rows if row["name"] == "risk_review")
+        spec = json.loads(task["spec"])
+        check = protocol.task_spec(
+            "risk", "risk_conservative", "risk_view", dependencies=spec["dependencies"],
+            question="独立核查拟议增减仓的最强反证、风险边界和失效条件。",
+        )
+        self.store.put_tasks(db, cycle_id, [check])
+        spec["dependencies"].append(check["id"])
+        db.execute("UPDATE tasks SET spec = ? WHERE cycle_id = ? AND id = ?",
+                   (encode(spec), cycle_id, task["id"]))
+        self.store.event(db, cycle_id, "independent_risk_queued", task_id=check["id"], trigger="allocation_change")
+
     def register_evidence(self, payload):
         with self.store.transaction(write=True) as db:
             cycle_id, row, task = self._attempt(db, payload)
@@ -470,11 +496,17 @@ class DeskService:
                 raise Conflict("cycle or task is no longer reading sources")
             spec = json.loads(task["spec"])
             source_id = str(payload.get("id") or "")
+            section = payload.get("section")
+            if section is not None and (not source_id.startswith("DATA:")
+                                        or section not in ("quote", "bars", "indicators", "fundamentals")):
+                raise ValueError("section must select quote, bars, indicators or fundamentals from a DATA source")
             if source_id.startswith("DATA:"):
                 symbol = source_id.removeprefix("DATA:")
                 if symbol in self.store.state(row)["research_symbols"] and spec["symbol"] in (None, symbol):
                     snapshot = self.store.snapshot(db, cycle_id)
-                    return {"kind": "data", "data_version": snapshot["data_version"], "data": snapshot["symbols"][symbol]}
+                    packet = snapshot["symbols"][symbol]
+                    data = packet if section is None else {section: packet.get(section)}
+                    return {"kind": "data", "data_version": snapshot["data_version"], "data": data}
             elif source_id.startswith("EV-"):
                 evidence = db.execute("SELECT payload FROM evidence WHERE cycle_id = ? AND id = ?",
                                       (cycle_id, source_id)).fetchone()
@@ -559,6 +591,30 @@ class DeskService:
             if self.store.find(db, storage.validate_cycle_id(cycle_id)):
                 return self.store.snapshot(db, cycle_id)
         return (storage.load_state(cycle_id) or {}).get("data") or {}
+
+    def report(self, cycle_id):
+        status = self.status(cycle_id)
+        cycle = status["cycle"]
+        final = None
+        facts, independent = [], []
+        if cycle["status"] == "completed":
+            artifacts = self.artifacts(cycle_id)
+            final = next((row["artifact"] for row in artifacts if row["name"] == "final_decision"), None)
+            risk = next((row["artifact"] for row in artifacts if row["name"] == "risk_review"), {})
+            buy_limits = {row["symbol"]: row["max_buy_price"] for row in risk.get("constraints", [])
+                          if "max_buy_price" in row}
+            if final and buy_limits:
+                # Keep the accepted model artifacts intact. The report carries the authoritative risk limit.
+                final = {**final, "decisions": [
+                    {**row, "max_buy_price": buy_limits[row["symbol"]]}
+                    if row["action"] == "BUY" and row["symbol"] in buy_limits else row
+                    for row in final["decisions"]
+                ]}
+            if final and cycle.get("execution_mode") == "serial_lead":
+                facts = report_snapshot_facts(self.data(cycle_id), [row["symbol"] for row in final["decisions"]])
+                independent = [row for row in artifacts if row["name"] == "risk_view"]
+        return {"cycle": cycle, "final_decision": final, "data_quality": status["data_quality"],
+                "errors": status["errors"], "snapshot_facts": facts, "independent_reviews": independent}
 
     def artifacts(self, cycle_id, *, bodies=True):
         with self.store.transaction() as db:

@@ -56,19 +56,24 @@
     },
     "summary": {
       "type": "string",
+      "minLength": 1,
       "maxLength": 1600
     },
     "facts": {
       "type": "array",
-      "minItems": 3,
       "items": {
         "type": "object",
-        "additionalProperties": true
+        "additionalProperties": true,
+        "required": ["claim", "evidence_id"],
+        "properties": {
+          "claim": {"type": "string", "minLength": 1},
+          "evidence_id": {"type": "string", "minLength": 1},
+          "as_of": {"type": "string"}
+        }
       }
     },
     "counter_evidence": {
       "type": "array",
-      "minItems": 1,
       "items": {
         "type": "string"
       }

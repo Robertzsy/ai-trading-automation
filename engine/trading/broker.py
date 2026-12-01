@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from engine.atomic_write import write_text_atomic
 from engine.portfolio import account as account_store
 from engine.runtime_lock import atomic_claim
+from .prices import buy_limit_rejection, paper_fill_price
 
 ROOT = Path(__file__).resolve().parents[2]
 from engine.paths import runtime_dir
@@ -95,7 +96,6 @@ def execute_orders(
         raise RuntimeError("自主执行当前只允许 trading.mode=paper")
     receipt_key = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(idempotency_key or "")).strip("-")[:120]
     trading = market_config.get("trading", {})
-    slippage = float(trading.get("slippage", 0) or 0)
     decimals = int(trading.get("price_decimals", 2) or 2)
     settlement = str(trading.get("settlement", "T+0"))
     date = now.date().isoformat()
@@ -156,7 +156,12 @@ def execute_orders(
                     rejected.append({"order": dict(raw_order), "reason": "订单字段无效"})
                     continue
 
-                fill_price = round(reference * (1 + slippage if side == "BUY" else 1 - slippage), decimals)
+                fill_price = paper_fill_price(reference, side, trading)
+                if side == "BUY" and "max_buy_price" in raw_order:
+                    rejection = buy_limit_rejection(raw_order["max_buy_price"], fill_price)
+                    if rejection:
+                        rejected.append({"order": dict(raw_order), **rejection})
+                        continue
                 gross = round(fill_price * shares, 2)
                 fee = _fees(side, gross, trading)
                 holding = _find_holding(holdings, symbol)

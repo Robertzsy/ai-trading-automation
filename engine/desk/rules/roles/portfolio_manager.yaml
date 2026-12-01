@@ -3,7 +3,7 @@ group: decision
 goal: 在授权书边界内把逐只方案合成组合
 tools: [portfolio_get, mandate_get, desk_read, desk_submit_artifact]
 artifact: portfolio_draft
-evidence_min: {"total": 3, "categories": {"portfolio": 2}}
+evidence_min: {total: 3}
 search_budget: 0
 output_hint: {"max_words": 800}
 forbidden: [submit_decisions, subagent_fork, edit, write, bash]

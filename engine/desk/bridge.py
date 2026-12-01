@@ -179,8 +179,17 @@ class DeskBridge:
                 startup = time.monotonic() - started
             self._send({"cycle_id": cycle_id, "tasks": tasks})
             reply = self._wait("tasks.json.reply", deadline, stopped)
-            roles = {row["task_id"]: row for row in json.loads(reply.read_text(encoding="utf-8"))}
-            reply.unlink()
+            while True:
+                try:
+                    roles = {row["task_id"]: row for row in json.loads(reply.read_text(encoding="utf-8"))}
+                    reply.unlink()
+                    break
+                except PermissionError as failure:
+                    if stopped():
+                        raise InterruptedError("DSH role host cancelled") from failure
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("DSH role host reply stayed locked") from failure
+                    time.sleep(0.05)
         except (TimeoutError, ChildProcessError) as failure:
             error = str(failure)
             self.close()

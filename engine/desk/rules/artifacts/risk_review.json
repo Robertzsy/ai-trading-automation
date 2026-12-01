@@ -204,6 +204,11 @@
             "minimum": 0,
             "maximum": 1
           },
+          "max_buy_price": {
+            "type": "number",
+            "minimum": 0,
+            "description": "可选的最高买入成交价，按标的报价币种填写有限正数。若 BUY 有硬性限价，必须在此填写。"
+          },
           "reason": {
             "type": "string",
             "minLength": 1

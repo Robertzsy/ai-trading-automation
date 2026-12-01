@@ -9,14 +9,17 @@ def validate_submission(rules, state, snapshot, task, artifact, evidence, accept
     role_rule = dict(rules.role(task["role"]))
     name = task["name"]
     if name != role_rule.get("artifact"):
-        role_rule.pop("evidence_min", None)
+        role_rule["evidence_min"] = {}
     scoped_evidence = [
         row for row in evidence
         if task["symbol"] is None or row.get("symbol") in (None, task["symbol"])
     ]
     registry = artifacts.EvidenceRegistry(scoped_evidence)
     report = artifacts.validate(name, artifact, rules, cycle=state, role_rule=role_rule, registry=registry)
-    disclosed_gap = name == "research_note" and artifact.get("gaps") and _optional_source_gap(task, snapshot, scoped_evidence)
+    focused = name == "research_note" and (
+        "snapshot_sections" in role_rule or state.get("execution_mode") == "serial_lead")
+    disclosed_gap = (name == "research_note" and not focused and artifact.get("gaps")
+                     and _optional_source_gap(task, snapshot, scoped_evidence))
     if disclosed_gap:
         soft = {"evidence_minimum", "category_minimum"}
         warnings = [row for row in report.errors if row["code"] in soft]
@@ -48,6 +51,9 @@ def validate_submission(rules, state, snapshot, task, artifact, evidence, accept
         as_of = market_datetime(artifact["as_of"], state["market"])
         if as_of is None or as_of > cutoff:
             report.add("invalid_date", "as_of must be a valid time within the cycle cutoff", path="as_of")
+    if focused and not artifact["facts"] and (artifact["stance"] != "unknown" or not artifact.get("gaps")):
+        report.add("missing_research_basis", "Provide a cited fact or disclose a specific gap with unknown stance",
+                   path="facts")
     for index, fact in enumerate(artifact.get("facts") or []):
         if "as_of" in fact:
             observed = market_datetime(fact["as_of"], state["market"])
@@ -94,6 +100,8 @@ def validate_submission(rules, state, snapshot, task, artifact, evidence, accept
         failures.extend(decision_checks.check_decisions(artifact, symbols, snapshot, mandate))
     if name == "risk_review":
         failures.extend(decision_checks.check_risk(artifact, symbols))
+    if state.get("execution_mode") == "serial_lead" and name in ("risk_review", "final_decision"):
+        failures.extend(decision_checks.check_reviewed_allocation(artifact["decisions"], accepted))
     if name == "final_decision":
         risk = next((row["artifact"] for row in accepted if row["name"] == "risk_review"), None)
         failures.extend(decision_checks.enforce_risk(artifact, risk) if risk else ["accepted risk review is required"])

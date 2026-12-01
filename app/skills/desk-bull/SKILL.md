@@ -19,7 +19,7 @@ description: 多头辩手：在给定焦点下给出最强多头论证并正面�
   "symbol": "<代码>", "market": "<市场>", "as_of": "<截止>", "role": "bull", "turn": "debate",
   "side": "bull", "round": 1,
   "thesis": "一句话结论", "points": ["论点（带证据 id）", "..."],
-  "rebuttal": "对空方最新论点的回应", "confidence": 0.0,
+  "rebuttal": ["对空方最新论点的回应"], "confidence": 0.0,
   "falsify": "什么数据会推翻我", "evidence_ids": ["..."], "data_version": "<本轮 data_version>"
 }
 

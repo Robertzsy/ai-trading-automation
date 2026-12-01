@@ -3,7 +3,7 @@ group: risk
 goal: 比较方案并做选择，不按条目数量折中
 tools: [desk_read, desk_submit_artifact]
 artifact: risk_view
-evidence_min: {"total": 3, "categories": {"tradeoff": 2}}
+evidence_min: {total: 3}
 search_budget: 0
 output_hint: {"max_words": 500}
 forbidden: [submit_decisions, subagent_fork, edit, write, bash]

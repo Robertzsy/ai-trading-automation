@@ -16,7 +16,8 @@ export function apply(ctx, config) {
       cycle_id: { type: "string", description: "已知的幂等轮次号，重试提交时沿用" },
       as_of: { type: "string", description: "可选的历史市场日期 YYYY-MM-DD" },
       label: { type: "string", description: "报告标签" },
-      execution_mode: { type: "string", enum: ["task_sessions", "lead_session"], description: "lead_session 使用常驻 Lead 会话" },
+      execution_mode: { type: "string", enum: ["task_sessions", "lead_session", "serial_lead"],
+        description: "lead_session 使用常驻 Lead 并行研究，serial_lead 串行推进并按需派出子代理（试用）" },
     },
     output: jsonOutput,
     async execute(args, exec) {

@@ -177,6 +177,20 @@ def test_account_drawdown_circuit_breaker_forces_full_liquidation():
     assert result["orders"][0]["protection_stage"] == "drawdown_liquidation"
 
 
+def test_paper_broker_rejects_buy_order_above_its_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr("engine.trading.broker.PORTFOLIO_LOCK", tmp_path / ".portfolio.lock")
+    portfolio = tmp_path / "portfolio.json"
+    _portfolio(portfolio)
+    result = execute_orders(
+        "cn", [{"side": "BUY", "symbol": "600519", "shares": 100, "reference_price": 100, "max_buy_price": 100}],
+        market_config=CN_CONFIG, trading_mode="paper", now=NOW, portfolio_path=portfolio,
+    )
+    assert result["fills"] == [] and result["cash_after"] == 100000
+    rejected, = result["rejected"]
+    assert rejected["reason_code"] == "BUY_PRICE_LIMIT_EXCEEDED"
+    assert rejected["estimated_fill_price"] == 100.10
+
+
 def test_paper_broker_enforces_t_plus_one_and_updates_cash(tmp_path):
     portfolio = tmp_path / "portfolio.json"
     _portfolio(portfolio)

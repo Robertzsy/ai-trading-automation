@@ -3,7 +3,7 @@ group: decision
 goal: 裁决多空辩论，判断证据是否支持结论
 tools: [desk_read, desk_submit_artifact]
 artifact: verdict
-evidence_min: {"total": 6, "categories": {"support": 4, "counter": 2}}
+evidence_min: {total: 6}
 search_budget: 0
 output_hint: {"max_words": 700}
 forbidden: [submit_decisions, subagent_fork, edit, write, bash]

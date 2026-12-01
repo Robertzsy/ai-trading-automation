@@ -3,7 +3,7 @@ group: decision
 goal: 把裁决转成可执行方案（动作/权重/目标/止损/概率）
 tools: [market_snapshot, calc_indicators, desk_read, desk_submit_artifact]
 artifact: trade_plan
-evidence_min: {"total": 4, "categories": {"price": 2, "thesis": 2}}
+evidence_min: {total: 4}
 search_budget: 0
 output_hint: {"max_words": 800}
 forbidden: [submit_decisions, subagent_fork, edit, write, bash]

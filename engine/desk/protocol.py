@@ -120,7 +120,7 @@ def task_spec(turn, role, name, *, symbol=None, round_number=0, revision=0, depe
     }
 
 
-def compile_tasks(rules: Rules, symbols: List[str]) -> List[dict]:
+def compile_tasks(rules: Rules, symbols: List[str], *, serial_lead=False) -> List[dict]:
     """Materialize the required work and dependencies before model dispatch."""
     turns = {turn.id: turn for turn in resolve(rules)}
     tasks = []
@@ -138,12 +138,16 @@ def compile_tasks(rules: Rules, symbols: List[str]) -> List[dict]:
     verdicts = []
     debate = team_for(rules, turns["debate"])
     for symbol in symbols:
-        research = [add("research", role=child.role, symbol=symbol, dependencies=[plan])
-                    for child in turns["research"].children]
+        if serial_lead:
+            research = [add("research", role="lead", name="research_note", symbol=symbol, dependencies=[plan])]
+        else:
+            research = [add("research", role=child.role, symbol=symbol, dependencies=[plan])
+                        for child in turns["research"].children]
         review = add("review", symbol=symbol, dependencies=research)
         prior = [review, *research]
         all_rounds = []
-        for round_number in range(1, int(debate["rounds"]) + 1):
+        rounds = 0 if serial_lead else int(debate["rounds"])
+        for round_number in range(1, rounds + 1):
             pair = [add("debate", symbol=symbol, role=role, name=rules.role(role)["artifact"],
                         round_number=round_number, dependencies=prior)
                     for role in debate["members"]]
@@ -156,7 +160,7 @@ def compile_tasks(rules: Rules, symbols: List[str]) -> List[dict]:
     views = [
         add("risk", role=role, name=rules.role(role)["artifact"], dependencies=[portfolio, *trades])
         for role in team_for(rules, turns["risk"])["members"]
-        if role != turns["risk"].canonical_role
+        if not serial_lead and role != turns["risk"].canonical_role
     ]
     risk = add("risk", dependencies=[portfolio, *views, *trades])
     add("final", dependencies=[risk, portfolio, *trades, *verdicts])

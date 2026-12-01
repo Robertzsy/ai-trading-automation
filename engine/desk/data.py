@@ -366,6 +366,27 @@ def health_text(snapshot: Mapping[str, Any]) -> str:
 
 
 # ── evidence seeds ─────────────────────────────────────────────────────────
+def report_snapshot_facts(snapshot: Mapping[str, Any], symbols: List[str]) -> List[Dict[str, Any]]:
+    """Price and disclosure facts calculated from the exact snapshot used in the cycle."""
+    facts = []
+    packets = snapshot.get("symbols") or {}
+    for symbol in symbols:
+        packet = packets.get(symbol) or {}
+        quote = packet.get("quote") or {}
+        bars = (packet.get("bars") or {}).get("rows") or []
+        last_bar = bars[-1] if bars else {}
+        records = (packet.get("fundamentals") or {}).get("records") or []
+        facts.append({
+            "symbol": symbol, "currency": quote.get("currency"),
+            "quote": {"price": quote.get("price"), "observed_at": quote.get("observed_at"),
+                      "trade_date": quote.get("last_trade_date")},
+            "latest_daily_close": {"price": last_bar.get("close"), "trade_date": last_bar.get("date")},
+            "financial_disclosure": {"total": len(records),
+                                     "with_date": sum(bool(record.get("disclosed_at")) for record in records)},
+        })
+    return facts
+
+
 def seed_evidence(snapshot: Mapping[str, Any]) -> List[Dict[str, Any]]:
     """Deterministic evidence rows for the core facts every role may cite."""
     rows: List[Dict[str, Any]] = []
@@ -401,6 +422,15 @@ def seed_evidence(snapshot: Mapping[str, Any]) -> List[Dict[str, Any]]:
                          "claim": f"上轨 {boll.get('upper')} / 中轨 {boll.get('mid')} / 下轨 {boll.get('lower')}；带宽 {boll.get('width')}",
                          "as_of": quote.get("last_trade_date"), "category": "risk"})
         bars = (packet.get("bars") or {}).get("rows") or []
+        volume = indicators.get("volume") or {}
+        volume_fields = {key: volume[key] for key in ("latest", "ma5", "ma10", "ma20") if volume.get(key) is not None}
+        if volume_fields or indicators.get("obv") is not None:
+            indicator_day = quote.get("last_trade_date")
+            fields = {**volume_fields, "OBV": indicators.get("obv"), "换手": indicators.get("turnover")}
+            rows.append({"id": f"EV-DATA-{symbol}-VOLUME", "title": f"{symbol} 量能指标",
+                         "source": f"冻结指标｜{quote.get('observed_at') or indicator_day}", "as_of": indicator_day,
+                         "claim": "；".join(f"{key} {value}" for key, value in fields.items() if value is not None),
+                         "category": "price_action"})
         if len(bars) >= 20:
             closes = [row.get("close") for row in bars if row.get("close") is not None]
             window = bars[-20:]
@@ -414,7 +444,9 @@ def seed_evidence(snapshot: Mapping[str, Any]) -> List[Dict[str, Any]]:
         for index, record in enumerate((fundamentals.get("records") or [])[:2]):
             metrics = record.get("metrics") or {}
             picked = []
-            for name in ("revenue", "net_income_parent", "gross_margin_pct", "net_margin_pct", "roe_pct", "debt_assets_pct"):
+            for name in ("revenue", "revenue_growth_yoy_pct", "net_income_parent", "net_income_growth_yoy_pct",
+                         "gross_margin_pct", "net_margin_pct", "roe_pct", "debt_assets_pct", "eps_basic", "eps_ttm",
+                         "cash_flow_operating", "cash_flow_operating_per_share"):
                 metric = metrics.get(name)
                 if isinstance(metric, dict) and metric.get("value") is not None:
                     picked.append(f"{name} {metric.get('value')} {metric.get('unit') or ''}".strip())

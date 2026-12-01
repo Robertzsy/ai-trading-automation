@@ -3,7 +3,7 @@ group: debate
 goal: 提出最强空头论证并指出数据缺口
 tools: [desk_read, desk_evidence_register, desk_submit_artifact]
 artifact: debate_round
-evidence_min: {"total": 4, "categories": {"support": 3, "counter": 1}}
+evidence_min: {total: 4}
 search_budget: 0
 output_hint: {"max_words": 600}
 forbidden: [submit_decisions, subagent_fork, edit, write, bash]
