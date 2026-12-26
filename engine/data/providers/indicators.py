@@ -294,9 +294,9 @@ def compute_all_indicators(
         turnover = realtime["turnover"]
 
     def change_over(window: int) -> Optional[float]:
-        if len(closes) < window or not closes[-window]:
+        if len(closes) <= window or not closes[-window - 1]:
             return None
-        return to_fixed(((closes[-1] - closes[-window]) / closes[-window]) * 100, 2)
+        return to_fixed(((closes[-1] - closes[-window - 1]) / closes[-window - 1]) * 100, 2)
 
     return {
         "mas": mas,

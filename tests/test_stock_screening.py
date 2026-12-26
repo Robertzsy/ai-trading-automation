@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -145,6 +145,28 @@ def test_configured_universe_is_a_hard_candidate_pool(monkeypatch, tmp_path):
     assert result.audit["configured_hard_pool"] is True
     assert set(result.symbols) == {"AAPL", "MSFT"}
     assert "NVDA" not in result.symbols
+
+
+def test_discontinuous_history_cannot_return_through_screening_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr(engine, "SCREENING_DIR", tmp_path)
+    monkeypatch.setenv("ATA_SERVER_MODE", "1")
+    snapshot = _snapshot("DELL", 20, 1e9)
+    snapshot["realtime"]["time"] = "2026-08-11 15:00:00"
+    snapshot["history"] = [
+        {"date": (NOW - timedelta(days=i)).date().isoformat(), "close": 100}
+        for i in range(21, 0, -1)
+    ]
+    assert engine._quote_issue(snapshot, "us", NOW, strict=True) is None
+    assert engine._quote_issue(snapshot, "us", NOW + timedelta(days=8), strict=True) == "stale_quote"
+    snapshot["history"][0]["date"] = "2013-01-01"
+    result = engine.run_screening(
+        "us", held_symbols=[], configured_symbols=["DELL"], fallback_symbols=[],
+        settings={"enabled": True}, autonomous_config={},
+        snapshot_loader=lambda symbols, workers: ({"DELL": snapshot}, {}), now=NOW,
+    )
+    assert result.market_data_errors["DELL"] == "discontinuous_history"
+    assert result.symbols == []
+    assert result.audit["research_symbols"] == []
 
 
 def test_optimizer_uses_recent_screening_shortlist(monkeypatch):

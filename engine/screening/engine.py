@@ -20,6 +20,7 @@ from engine.screening.storage import (
 
 ROOT = Path(__file__).resolve().parents[2]
 from engine.paths import runtime_dir
+from engine.server_mode import is_server_mode
 SCREENING_DIR = runtime_dir() / "screener"
 logger = logging.getLogger("ai-trading-automation.screening")
 
@@ -339,6 +340,39 @@ def _valuation_score(pe: float, pb: float) -> float:
     else:
         pb_score = 20.0
     return (pe_score + pb_score) / 2
+
+
+def _quote_issue(snapshot, market, now, *, strict=False):
+    """Reject unusable bars before computing cross-sectional scores."""
+    from zoneinfo import ZoneInfo
+    if not isinstance(snapshot, Mapping):
+        return "missing_snapshot"
+    rt = snapshot.get("realtime") or {}
+    bars = snapshot.get("history") or []
+    if not strict and not bars:
+        return None
+    if len(bars) < 21:
+        return "short_history"
+    try:
+        dates = [datetime.fromisoformat(str(x["date"])[:10]).date() for x in bars[-21:]]
+        prices = [_number(x["close"]) for x in bars[-21:]]
+        stamp = re.sub(r"\D", "", str(rt.get("time") or ""))[:8]
+        day = datetime.strptime(stamp, "%Y%m%d").date() if stamp or strict else dates[-1]
+    except (KeyError, ValueError, TypeError):
+        return "invalid_history_date"
+    if min(prices) <= 0 or _number(rt.get("price")) <= 0:
+        return "invalid_price"
+    if any(not 0 < (b - a).days <= 14 for a, b in zip(dates, dates[1:])):
+        return "discontinuous_history"
+    if strict:
+        zone = ZoneInfo("America/New_York" if market == "us" else "Asia/Shanghai")
+        if not 0 <= (now.astimezone(zone).date() - day).days <= (5 if market == "us" else 12):
+            return "stale_quote"
+    if not 0 <= (day - dates[-1]).days <= (5 if market == "us" else 12):
+        return "quote_history_date_mismatch"
+    if any(abs(b / a - 1) > .5 for a, b in zip(prices, prices[1:] + [_number(rt.get("price"))])):
+        return "unverified_price_jump"
+    return None
 
 
 def _factor_rows(
@@ -770,7 +804,16 @@ def run_screening(
     snapshots, errors = snapshot_loader([symbol for symbol in requested if symbol not in recalled_snapshots], workers)
     snapshots.update(recalled_snapshots)
     errors.update(recalled_errors)
-    scored = _factor_rows(preselected, snapshots, settings) if enabled else []
+    eligible = []
+    for item in preselected:
+        symbol = item["symbol"]
+        issue = _quote_issue(snapshots.get(symbol), market, now, strict=is_server_mode()) if enabled else None
+        if issue:
+            rejected[issue] = rejected.get(issue, 0) + 1
+            errors.setdefault(symbol, issue)
+        else:
+            eligible.append(item)
+    scored = _factor_rows(eligible, snapshots, settings) if enabled else []
     metadata = {row["symbol"]: row for row in preselected}
     for row in scored:
         row["aliases"] = metadata[row["symbol"]].get("aliases", [])
@@ -792,7 +835,7 @@ def run_screening(
             store = None
     selected = candidates[:shortlist_size]
     selected_symbols = [item["symbol"] for item in selected]
-    if not selected_symbols:
+    if not enabled and not selected_symbols:
         selected_symbols = [symbol for symbol in requested if symbol not in held][:shortlist_size]
         selected = [
             {
@@ -809,7 +852,7 @@ def run_screening(
     # Allowed holdings remain available to portfolio/risk consumers. They are
     # never implicitly added to the paid research list.
     research_symbols = [row["symbol"] for row in research]
-    if not research_symbols and not scored:
+    if not enabled and not research_symbols and not scored:
         research_symbols = [row["symbol"] for row in selected if (row.get("price") or 0) > 0][:8]
     symbols = _dedupe([*held, *selected_symbols], max_universe)
     selected_snapshots = {symbol: snapshots[symbol] for symbol in symbols if symbol in snapshots}

@@ -123,6 +123,7 @@ async function getTencentRealtime(market, code) {
   // 市场特有字段
   if (market === "cn") {
     data.amount = parseFloat(f[37]); // 成交额(万元)
+    data.amount_unit = "wan";
     data.turnover = parseFloat(f[38]); // 换手率
     data.pe = parseFloat(f[39]); // PE
     data.amplitude = parseFloat(f[43]); // 振幅
@@ -137,7 +138,7 @@ async function getTencentRealtime(market, code) {
     data.amplitude = parseFloat(f[48]);
   } else if (market === "us") {
     data.currency = f[35] || "USD";
-    data.amount = parseFloat(f[37]); // 成交量(股)
+    data.amount = parseFloat(f[37]); // 成交额(美元)
     data.market_cap = parseFloat(f[45]);
     data.pe = parseFloat(f[39]);
     data.high_52w = parseFloat(f[48]);
@@ -165,7 +166,7 @@ function tencentHistoryCodes(market, code) {
   return [...new Set([base + ".OQ", base + ".N", compact + ".N", compact + ".OQ"])];
 }
 
-async function getTencentHistory(market, code, period = "day", count = 1023, fq = "qfq", loadText = fetchText) {
+async function getTencentHistory(market, code, period = "day", count = 1023, fq = "qfq", loadText = fetchText, asOf = "") {
   let best = { error: "暂无K线数据", count: 0, data: [] };
   for (const tencentCode of tencentHistoryCodes(market, code)) {
     try {
@@ -175,8 +176,18 @@ async function getTencentHistory(market, code, period = "day", count = 1023, fq 
       if (!node) continue;
       const rows = node["qfq" + period] || node[period] || [];
       if (!Array.isArray(rows)) continue;
-      const data = rows.map(r => ({date: r[0], open: +r[1], close: +r[2], high: +r[3], low: +r[4], volume: +r[5]}))
+      let data = rows.map(r => ({date: r[0], open: +r[1], close: +r[2], high: +r[3], low: +r[4], volume: +r[5]}))
         .filter(r => Number.isFinite(r.close) && r.close > 0);
+      // A delisted US alias can contain decades-old bars plus one live bar.
+      // Only a continuous tail can support moving averages and returns.
+      if (market === "us" && period === "day") {
+        const end = Date.parse(data.at(-1)?.date);
+        if (asOf && Math.abs(Date.parse(asOf) - end) > 5 * 86400000) continue;
+        for (let i = data.length - 1; i > 0; --i) {
+          const gap = Date.parse(data[i].date) - Date.parse(data[i - 1].date);
+          if (gap > 14 * 86400000 || gap < 0) { data = data.slice(i); break; }
+        }
+      }
       if (data.length > best.count) best = { code: tencentCode, count: data.length, data };
       if (data.length >= Math.min(30, count)) return best;
     } catch (error) {
@@ -220,7 +231,7 @@ async function getSinaRealtime(sinaCode) {
     high: parseFloat(fields[4]),
     low: parseFloat(fields[5]),
     volume: parseInt(fields[8]),
-    amount: parseFloat(fields[9]),
+    amount: parseFloat(fields[9]), amount_unit: "base",
     bid1: parseFloat(fields[11]),
     bid1_vol: parseInt(fields[12]),
     ask1: parseFloat(fields[21]),
@@ -680,14 +691,14 @@ function computeAllIndicators(klineData, realtime = null) {
   let turnover = null;
   if (realtime && realtime.turnover) turnover = realtime.turnover;
 
-  const change5d = closes.length >= 5
-    ? +(((closes[closes.length - 1] - closes[closes.length - 5]) / closes[closes.length - 5]) * 100).toFixed(2)
+  const change5d = closes.length > 5
+    ? +(((closes[closes.length - 1] - closes[closes.length - 6]) / closes[closes.length - 6]) * 100).toFixed(2)
     : null;
-  const change10d = closes.length >= 10
-    ? +(((closes[closes.length - 1] - closes[closes.length - 10]) / closes[closes.length - 10]) * 100).toFixed(2)
+  const change10d = closes.length > 10
+    ? +(((closes[closes.length - 1] - closes[closes.length - 11]) / closes[closes.length - 11]) * 100).toFixed(2)
     : null;
-  const change20d = closes.length >= 20
-    ? +(((closes[closes.length - 1] - closes[closes.length - 20]) / closes[closes.length - 20]) * 100).toFixed(2)
+  const change20d = closes.length > 20
+    ? +(((closes[closes.length - 1] - closes[closes.length - 21]) / closes[closes.length - 21]) * 100).toFixed(2)
     : null;
 
   return {
@@ -893,7 +904,7 @@ async function main() {
     let realtime, history;
     try {
       realtime = await getTencentRealtime(parsed.market, parsed.code);
-      history = await getTencentHistory(parsed.market, parsed.code, "day", 1023, "qfq");
+      history = await getTencentHistory(parsed.market, parsed.code, "day", 1023, "qfq", fetchText, String(realtime.time || "").slice(0, 10));
       if (realtime.error) throw new Error(realtime.error);
       if (history.error) throw new Error(history.error);
     } catch (e) {

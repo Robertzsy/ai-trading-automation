@@ -51,6 +51,48 @@ const loader = async url => {
     subprocess.run(["node", "-e", js, str(SCRIPT)], check=True, capture_output=True, text=True)
 
 
+def test_us_history_skips_stale_alias_even_with_a_single_live_bar():
+    js = """
+const assert = require('node:assert/strict');
+const {getTencentHistory} = require(process.argv[1]);
+const bars = start => Array.from({length: 40}, (_, i) =>
+  [new Date(Date.parse(start) + i * 86400000).toISOString().slice(0, 10), 1, 2, 3, 1, 100]);
+(async () => {
+  for (const liveBar of [false, true]) {
+    const loader = async url => {
+      const code = new URL(url).searchParams.get('param').split(',')[0];
+      const old = code.endsWith('.OQ');
+      const rows = bars(old ? '2013-01-01' : '2026-11-02');
+      if (old && liveBar) rows.push(['2026-12-11', 1, 2, 3, 1, 100]);
+      return JSON.stringify({code: 0, data: {[code]: {qfqday: rows}}});
+    };
+    const result = await getTencentHistory('us', 'DELL', 'day', 1023, 'qfq', loader, '2026-12-11');
+    assert.equal(result.code, 'usDELL.N');
+    assert.equal(result.count, 40);
+    assert.equal(result.data[0].date, '2026-11-02');
+  }
+})();
+"""
+    subprocess.run(["node", "-e", js, str(SCRIPT)], check=True)
+
+
+def test_turnover_is_normalized_to_base_units_only_once(monkeypatch):
+    from engine.data import external_quotes
+
+    monkeypatch.setattr(external_quotes, "tushare_snapshot", lambda market: {})
+    monkeypatch.setattr(external_quotes, "_record_data_quality", lambda *args: None)
+    for symbol, market, unit, expected in [
+        ("DELL", "us", "base", 123),
+        ("600519", "cn", "wan", 1_230_000),
+        ("600519", "cn", "base", 123),
+    ]:
+        quote = {"market": market, "amount": 123, "amount_unit": unit, "pe": 15}
+        for _ in range(2):
+            external_quotes.enrich_snapshot(symbol, {"realtime": quote})
+            assert quote["amount"] == expected
+            assert quote["amount_unit"] == "base"
+
+
 def test_history_command_does_not_silently_truncate_to_sixty_rows():
     source = SCRIPT.read_text(encoding="utf-8")
     assert "const recent60 = allData.slice(-60);" not in source

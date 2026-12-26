@@ -736,6 +736,13 @@ def test_volume_indicators_use_the_last_twenty_bars():
     )
 
 
+def test_returns_use_full_trading_intervals(tmp_path):
+    bars = [dict(bar, close=100 + i) for i, bar in enumerate(_lcg_bars(31))]
+    expected = {"d5": 4.0, "d10": 8.33, "d20": 18.18}
+    assert indicators.compute_all_indicators(bars)["change"] == expected
+    assert _js_indicators(bars, tmp_path)["change"] == expected
+
+
 def test_tiers_conform_to_the_bar_provider_protocol():
     assert isinstance(AkshareProvider("em"), base.BarProvider)
     assert isinstance(AkshareProvider("sina"), base.BarProvider)

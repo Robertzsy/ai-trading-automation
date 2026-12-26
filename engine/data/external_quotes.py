@@ -360,8 +360,9 @@ def enrich_snapshot(symbol: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     # The Node/Tencent snapshot reports A-share turnover in 万元; normalise to
     # the base unit (元 / 港元) so downstream thresholds compare like with like.
     amount = _number(realtime.get("amount"))
-    if amount:
-        amount = amount * 10000
+    if amount and realtime.get("amount_unit", "wan" if market in {"cn", "etf"} else "base") == "wan":
+        amount *= 10000
+    realtime["amount_unit"] = "base"
     pe = _number(realtime.get("pe"))
     initial_gaps = [name for name, value in (("amount", amount), ("pe", pe)) if not value]
 
