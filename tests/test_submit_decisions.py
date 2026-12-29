@@ -73,6 +73,7 @@ def isolate(monkeypatch, tmp_path):
         return {"realtime": {"price": 100, "amount": 2e8, "name": symbol}, "history": [], "indicators": {}}
 
     monkeypatch.setattr("engine.data.fetcher.snapshot", fake_snapshot)
+    monkeypatch.setattr("engine.data.fetcher.realtime", lambda symbol: fake_snapshot(symbol)["realtime"])
     monkeypatch.setattr("engine.screening.preview._snapshot_loader", lambda symbols, limit: ({s: fake_snapshot(s) for s in symbols}, {}))
     return tmp_path
 
@@ -105,7 +106,7 @@ def test_submit_buy_limit_uses_rounded_fill_price(monkeypatch, tmp_path, quote, 
     hk_config = {**CN_CONFIG, "trading": {**CN_CONFIG["trading"], "settlement": "T+0", "slippage": 0.0015}}
     monkeypatch.setattr(decision_execution.cfg, "market_config", lambda market: hk_config)
     monkeypatch.setitem(decision_execution.cfg.raw.setdefault("optimizer", {}), "default_symbols", {"hk": ["09990"]})
-    monkeypatch.setattr("engine.data.fetcher.snapshot", lambda _: {"realtime": {"price": quote}})
+    monkeypatch.setattr("engine.data.fetcher.realtime", lambda _: {"price": quote})
     decision = {"symbol": "09990", "action": "BUY", "target_weight": 0.06, "confidence": 0.9, "max_buy_price": 100}
     result = _submit("hk", decisions=[decision])
     assert len(result["fills"]) == fills
@@ -382,6 +383,36 @@ def test_bound_submission_requires_exact_run_decisions(tmp_path, monkeypatch):
     # The rejection is terminal for this key.
     record = json.loads((tmp_path / "idempotency" / f"{cycle_id}.json").read_text(encoding="utf-8"))
     assert record["status"] == "rejected"
+
+
+def test_bound_run_keeps_decisions_and_records_a_missing_execution_quote(tmp_path, monkeypatch):
+    from engine import analysis_runs
+
+    cycle_id = "scheduled-quote-block-01"
+    decisions = [{"symbol": "688981", "action": "BUY", "target_weight": 0.05, "confidence": 0.9}]
+    ready = _ready_run(monkeypatch, tmp_path, cycle_id, decisions)
+
+    def unavailable_history(_symbol):
+        pytest.fail("Execution price lookup must not require historical data")
+
+    monkeypatch.setattr("engine.data.fetcher.snapshot", unavailable_history)
+    monkeypatch.setattr("engine.data.fetcher.realtime", lambda _: {"error": "quote unavailable"})
+    with pytest.raises(ValueError, match="行情缺失"):
+        _submit(idempotency_key=cycle_id, decisions=decisions)
+
+    blocked = analysis_runs.get(cycle_id)
+    assert blocked["status"] == "ready_for_execution"
+    assert blocked["decisions"] == ready["decisions"]
+    assert blocked["execution"] == {
+        "status": "blocked", "reason_code": "MISSING_EXECUTION_QUOTES",
+        "missing_symbols": ["688981"], "fills": [],
+    }
+    assert not (tmp_path / "idempotency" / f"{cycle_id}.json").exists()
+
+    monkeypatch.setattr("engine.data.fetcher.realtime", lambda _: {"price": 100})
+    result = _submit(idempotency_key=cycle_id, decisions=decisions)
+    assert len(result["fills"]) == 1
+    assert analysis_runs.get(cycle_id)["status"] == "completed"
 
 
 def test_bound_submission_requires_ready_status(tmp_path, monkeypatch):

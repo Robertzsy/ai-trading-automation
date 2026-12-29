@@ -2,6 +2,12 @@
 import { randomUUID, createHash } from "node:crypto";
 
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
+const INSUFFICIENT_BALANCE = "provider_insufficient_balance";
+function failureCode(failure, fallback) {
+  if (Number(failure?.status ?? failure?.statusCode) === 402) return INSUFFICIENT_BALANCE;
+  const code = failure?.code;
+  return typeof code === "string" && /^[A-Z0-9_]{1,48}$/.test(code) ? code : fallback;
+}
 export function normalizeUsage(value, format = "sdk") {
   if (!value) return null;
   const input = count(format === "sdk" ? value.inputTokens : value.input_tokens);
@@ -30,7 +36,10 @@ export function installAnalysisMeter(ctx, client) {
   const record = (agent, row, sessionId) => {
     let identity = agent ? locate(agent, sessionId) : sessions.get(String(sessionId ?? ""));
     if (!identity && !agent && cycles.size === 1) identity = { cycleId: cycles.keys().next().value, stage: "auxiliary", label: "auxiliary", attribution: "single_cycle_inference" };
-    if (identity) send(identity.cycleId, { ...row, ...identity, agent_id: agent ? String(agent.id) : null });
+    if (identity) {
+      if (row.error === INSUFFICIENT_BALANCE) cycles.get(identity.cycleId)?.add(identity.stage);
+      send(identity.cycleId, { ...row, ...identity, agent_id: agent ? String(agent.id) : null });
+    }
     else if (agent) { const rows = pending.get(agent) ?? []; rows.push(row); if (rows.length > 100) unattributed++; pending.set(agent, rows.slice(-100)); }
     else if (cycles.size) unattributed++;
   };
@@ -42,15 +51,27 @@ export function installAnalysisMeter(ctx, client) {
       system_chars: options.system?.length ?? 0, started_at: new Date().toISOString() };
     return (async function* () {
       let usage = null, finish = "unknown", error = null;
-      try { for await (const chunk of next()) { if (chunk.type === "usage") usage = normalizeUsage(chunk.usage); if (chunk.type === "finish") finish = chunk.reason?.kind ?? chunk.finish?.kind ?? "unknown"; yield chunk; } }
-      catch (failure) { error = String(failure.code ?? "transport_error"); throw failure; }
+      try {
+        for await (const chunk of next()) {
+          if (chunk.type === "usage") usage = normalizeUsage(chunk.usage);
+          if (chunk.type === "finish") {
+            const reason = chunk.reason ?? chunk.finish;
+            finish = reason?.kind ?? "unknown";
+            if (finish === "error") error = failureCode(reason.failure ?? reason.error, "model_error");
+          }
+          yield chunk;
+        }
+      } catch (failure) {
+        error = failureCode(failure, "transport_error");
+        throw failure;
+      }
       finally { record(agent, { ...row, finished_at: new Date().toISOString(), finish_reason: finish, error, usage, metered: usage !== null }, options.sessionId); }
     })();
   });
   ctx.on("research/model-usage", (agent, row) => record(agent, row));
   return {
     begin(cycleId, parent) {
-      cycles.set(cycleId, true);
+      cycles.set(cycleId, new Set());
       if (cycles.size > 8) cycles.delete(cycles.keys().next().value);
       if (!parent) return;
       const identity = { cycleId, stage: "orchestration", label: "parent", attribution: "agent" };
@@ -62,6 +83,9 @@ export function installAnalysisMeter(ctx, client) {
       const identity = { cycleId, stage, label, attribution: "agent" };
       if (agent) { identities.set(agent, identity); if (agent.session?.id) sessions.set(String(agent.session.id), identity); }
       while (sessions.size > 256) sessions.delete(sessions.keys().next().value);
+    },
+    hasInsufficientBalance(cycleId, stage) {
+      return cycles.get(cycleId)?.has(stage) === true;
     },
     async flush(cycleId) {
       await queue;

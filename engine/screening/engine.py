@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -476,6 +477,17 @@ def _factor_rows(
             + factors["risk_adjusted_momentum"] * 0.14
         )
         score = sum(factors[key] * weights.get(key, 0) for key in factors) / weight_sum
+        # Do not count the same price surge twice via correlated momentum factors.
+        # Measure extension and realised daily risk separately from trend strength.
+        bars = (snapshot.get("history") or [])[-21:]
+        closes = [_number(bar.get("close")) for bar in bars]
+        daily_risk = 0.0
+        if len(closes) == 21 and min(closes) > 0:
+            import statistics
+            daily_risk = statistics.pstdev((b / a - 1) * 100 for a, b in zip(closes, closes[1:]))
+        extension = (price / ma20 - 1) * 100 if ma20 else 0
+        penalty = min(25.0, max(0, extension - 8) + 2 * max(0, daily_risk - 3) + max(0, -d5 - 3))
+        quality = .55 * score + .20 * factors["low_volatility"] + .15 * valuation + .10 * liquidity - penalty
         reasons = [f"20日动量 {d20:+.1f}%", f"成交额 {amount / 100_000_000:.1f}亿"]
         if ma5 > ma10 > ma20 > 0:
             reasons.append("均线多头")
@@ -488,13 +500,20 @@ def _factor_rows(
             "name": str(row.get("name", realtime.get("name", ""))),
             "score": round(score, 2),
             "price": round(price, 6),
-            "change_pct": round(_number(row.get("change_pct", realtime.get("change_pct"))), 3),
+            "change_pct": round(_number(row.get("change_pct", realtime.get("change_pct"))), 3)
+                if row.get("source") != "tencent" else round(row["change_pct"], 3),
+            "quote_time": realtime.get("time"),
+            "prev_close": realtime.get("prev_close"),
             "amount": round(amount, 2),
             "market_cap": round(_number(row.get("market_cap")), 2),
             "sector": str(row.get("sector", "")),
             "industry": str(row.get("industry", "")),
             "factors": {key: round(value, 2) for key, value in factors.items()},
             "potential": round(potential, 2),
+            "quality_score": round(quality, 2),
+            "risk_penalty": round(penalty, 2),
+            "daily_risk_pct": round(daily_risk, 2),
+            "ma20_extension_pct": round(extension, 2),
             "evidence": reasons,
         })
     return sorted(results, key=lambda item: (-(0.55 * item["potential"] + 0.45 * item["score"]), item["symbol"]))
@@ -502,6 +521,10 @@ def _factor_rows(
 
 def _latest_path(market: str) -> Path:
     return SCREENING_DIR / f"latest-{market}.json"
+
+
+def _selection_version(market):
+    return 4 if is_server_mode() and market == "us" else daily_signals.SELECTION_VERSION
 
 
 def latest_screening(market: str, *, max_age_minutes: Optional[int] = None, now: Optional[datetime] = None, for_research: bool = False) -> Optional[Dict[str, Any]]:
@@ -526,8 +549,13 @@ def latest_screening(market: str, *, max_age_minutes: Optional[int] = None, now:
         except (OSError, json.JSONDecodeError):
             return None
     if for_research:
+        if is_server_mode() and normalized == "us":
+            from engine.screening.us_quotes import VERSION
+            if (payload.get("quote_health", {}).get("version") != VERSION
+                    or payload.get("quote_health", {}).get("blocked")):
+                return None
         current_daily = daily_signals.load_daily(now or datetime.now().astimezone())
-        if payload.get("selection_version") != daily_signals.SELECTION_VERSION or payload.get("daily", {}).get("hash") != current_daily.get("hash"):
+        if payload.get("selection_version") != _selection_version(normalized) or payload.get("daily", {}).get("hash") != current_daily.get("hash"):
             return None
         max_age_minutes = int(settings.get("refresh_minutes", 30))
     if max_age_minutes is not None:
@@ -721,9 +749,15 @@ def run_screening(
     snapshot_limit = max(1, min(60, int(settings.get("snapshot_limit", 24))))
     shortlist_size = max(1, min(max_universe, int(settings.get("shortlist_size", 8))))
     workers = max(1, int(autonomous_config.get("market_data_workers", 4)))
+    if is_server_mode():
+        workers = min(workers, 2)
     store = get_screening_store(settings)
+    discovery = {}
     discovery_error = ""
     discovered_count = 0
+    from engine.screening import us_quotes
+    fresh_us = enabled and not configured and market == "us" and is_server_mode()
+    feed, active, exits = {}, {}, {}
     rejected: Dict[str, int] = {}
 
     if not enabled:
@@ -740,14 +774,54 @@ def run_screening(
             source = str(discovery.get("source", "market-data-provider"))
             status = "screened"
             discovered_count = len(discovery.get("data", []))
-            rows, rejected = _filter_candidates(discovery.get("data", []), market, settings)
-            if not rows:
-                raise RuntimeError("all discovered candidates were filtered out")
+            rows = discovery.get("data", [])
+            if not fresh_us:
+                rows, rejected = _filter_candidates(rows, market, settings)
+                if not rows:
+                    raise RuntimeError("all discovered candidates were filtered out")
         except Exception as exc:
             source = "optimizer-default-fallback"
             status = "fallback"
             discovery_error = str(exc)[:1000]
             rows = [{"symbol": item, "name": ""} for item in fallback]
+
+    if fresh_us:
+        from engine.screening.comparison import open_plans
+        from engine.screening.rotation import recent_reviews, exit_reviews
+        generated = _parse_time(discovery.get("generated_at"))
+        degraded = bool(discovery.get("stale") or discovery.get("provider_error") or discovery_error)
+        discovery_error = discovery_error or discovery.get("provider_error", "")
+        directory_date = None
+        if degraded:
+            try:
+                rows, directory_date = us_quotes.directory_pool(rows, now, SCREENING_DIR / "us-directory.json",
+                    min(500, int(settings.get("discovery_limit") or 500)))
+                source = "nasdaqtrader-symbol-directory"
+            except Exception as exc:
+                discovery_error += " / directory: " + type(exc).__name__
+        recent = list(recent_reviews("us"))
+        active = open_plans(recent, now)
+        exits = exit_reviews(now, held, recent)
+        extra = sorted((set(active) | set(exits)) - {row["symbol"] for row in rows})
+        # Only reintroduce previously known symbols. No trade is authorized by a trigger.
+        old = {r["symbol"]:r for r in discovery.get("data", [])}
+        if directory_date:
+            directory = json.loads((SCREENING_DIR / "us-directory.json").read_text(encoding="utf-8"))["symbols"]
+            rows.extend(dict(symbol=s, name=directory[s]) for s in extra[:20] if s in directory)
+        elif degraded:
+            rows.extend(old[s] for s in extra[:20] if s in old)
+        discovered_count = len(rows)
+        rows, feed = us_quotes.refresh(rows, now)
+        age = (now-generated).total_seconds() if generated and generated.tzinfo else None
+        feed.update(directory_date=directory_date, fallback=degraded, universe_at=discovery.get("generated_at"),
+                    checked_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                    cache_age_seconds=int(age) if age is not None else None)
+        if degraded and not directory_date and (age is None or not 0 <= age <= 14*86400):
+            feed["blocked"] = True
+        status = "coverage_blocked" if feed["blocked"] else "degraded" if degraded or feed["errors"] else "screened"
+        rows, rejected = _filter_candidates(rows, market, settings)
+        if feed["blocked"]:
+            rows = []
 
     condition_rejected: Dict[str, int] = {}
     mx_audit: Optional[Dict[str, Any]] = None
@@ -777,7 +851,7 @@ def run_screening(
              "aliases": identities.get(row["symbol"], {}).get("aliases", row.get("aliases", []))} for row in rows]
     recalled_snapshots, recalled_errors = {}, {}
     daily_added = 0
-    if enabled and not configured and daily.get("events"):
+    if enabled and not configured and not fresh_us and daily.get("events"):
         # The catalogue is local. Fetch only the at-most-ten event matches
         # outside discovery, then apply the same filters as every other source.
         try:
@@ -799,7 +873,8 @@ def run_screening(
         rows, condition_rejected = _apply_conditions(rows, conditions)
         if not rows:
             status = "conditions_no_match"
-    preselected = daily_signals.preselect(rows, snapshot_limit, daily, market, _cheap_score)
+    preselected = (us_quotes.lanes(rows, snapshot_limit, daily, _cheap_score, active, exits)
+                   if fresh_us else daily_signals.preselect(rows, snapshot_limit, daily, market, _cheap_score))
     requested = _dedupe([*held, *(row.get("symbol") for row in preselected)])
     snapshots, errors = snapshot_loader([symbol for symbol in requested if symbol not in recalled_snapshots], workers)
     snapshots.update(recalled_snapshots)
@@ -808,11 +883,28 @@ def run_screening(
     for item in preselected:
         symbol = item["symbol"]
         issue = _quote_issue(snapshots.get(symbol), market, now, strict=is_server_mode()) if enabled else None
+        if fresh_us and not issue:
+            try:
+                rt = snapshots[symbol]["realtime"]
+                if rt.get("code") not in (None, symbol, "us"+symbol):
+                    raise ValueError("mismatched_symbol")
+                live = us_quotes.price_fields(rt, datetime.now().astimezone())
+                amount = float(rt["amount"])
+                if not math.isfinite(amount) or amount <= 0:
+                    raise ValueError("turnover")
+                item.update(live, amount=amount)
+            except (KeyError, ValueError, OverflowError, TypeError):
+                issue = "invalid_live_quote"
         if issue:
             rejected[issue] = rejected.get(issue, 0) + 1
             errors.setdefault(symbol, issue)
         else:
             eligible.append(item)
+    if fresh_us:
+        feed.update(snapshot_valid=len(eligible), snapshot_requested=len(preselected))
+        if preselected and len(eligible) < .8 * len(preselected):
+            feed["blocked"] = True
+            status = "coverage_blocked"
     scored = _factor_rows(eligible, snapshots, settings) if enabled else []
     metadata = {row["symbol"]: row for row in preselected}
     for row in scored:
@@ -822,7 +914,29 @@ def run_screening(
         snapshot = snapshots.get(symbol, {})
         reason = snapshot.get("indicators", {}).get("error") or snapshot.get("error") or "Insufficient quote or indicator data"
         errors.setdefault(symbol, str(reason)[:500])
-    candidates, research = daily_signals.rank_and_select(scored, daily, market, snapshots=snapshots)
+    history = None
+    reviews = {}
+    if _selection_version(market) == 4 and enabled and not configured and not conditions:
+        from engine.screening.rotation import holding_reviews, recent_reviews, review_history
+
+        # Fetching the entire universe can take minutes. The timestamp used
+        # for freshness must not precede a quote fetched by this same pass.
+        as_of = datetime.now().astimezone()
+        if not fresh_us:
+            recent = list(recent_reviews(market))
+        history = review_history(recent, market, now)
+        reviews = holding_reviews(held, snapshots, history, market, as_of)
+        if fresh_us:
+            from engine.screening.rotation import add_rechecks
+            add_rechecks(scored, metadata, history, active, exits, snapshots, as_of)
+    candidates, research = daily_signals.rank_and_select(
+        scored, daily, market, snapshots=snapshots, limit=4 if is_server_mode() else 8,
+        history=history, held=held,
+        minimum_score=55 if is_server_mode() else None)
+    if feed.get("blocked"):
+        research = []
+        for row in candidates:
+            row.update(research_selected=False, excluded_reason="coverage_blocked")
     mongo_snapshots_written = False
     if store is not None:
         try:
@@ -834,6 +948,9 @@ def run_screening(
             logger.warning("MongoDB screening snapshot/factor write failed: %s", exc)
             store = None
     selected = candidates[:shortlist_size]
+    if history is not None:
+        selected = research + [row for row in candidates if not row["research_selected"]
+                               and not row.get("excluded_reason")][:max(0, shortlist_size - len(research))]
     selected_symbols = [item["symbol"] for item in selected]
     if not enabled and not selected_symbols:
         selected_symbols = [symbol for symbol in requested if symbol not in held][:shortlist_size]
@@ -877,8 +994,9 @@ def run_screening(
         "daily_events_count": len(daily.get("events", [])),
         "daily_added_count": daily_added,
         "daily_evaluated_count": sum(row.get("daily_relevance", 0) > 0 for row in preselected),
-        "selection_version": daily_signals.SELECTION_VERSION,
-        "selection_strategy": daily_signals.SELECTION_STRATEGY,
+        "selection_version": 4 if history is not None else daily_signals.SELECTION_VERSION,
+        "selection_strategy": "quality-rotation-v4" if history is not None else daily_signals.SELECTION_STRATEGY,
+        "holding_reviews": reviews,
         "allowed_symbols": symbols,
         "selected": selected,
         "rejected": rejected,
@@ -889,7 +1007,23 @@ def run_screening(
         "market_data_errors": selected_errors,
         "storage_backend": "mongodb+json" if mongo_snapshots_written else "json",
     }
+    if fresh_us:
+        audit.update(quote_health=feed, selection_strategy=us_quotes.VERSION, exit_reviews=exits)
+    if history is not None and market == "us":
+        from engine.investment.mandate import get_mandate
+        from engine.screening.comparison import comparison
+        try:
+            comparison(audit, scored, daily, snapshots, recent, history, held, as_of, get_mandate()["profile"])
+        except Exception:
+            logger.exception("US comparison unavailable, keeping original screening")
     _write_json(_latest_path(market), audit)
+    if os.environ.get("ATA_VALIDATION_TRACKING") == "1":
+        from engine.validation import record_screening
+
+        try:
+            record_screening(audit, preselected, scored)
+        except OSError:
+            logger.exception("Could not persist the screening validation cohort for %s", market)
     if store is not None:
         try:
             store.write_run(audit)

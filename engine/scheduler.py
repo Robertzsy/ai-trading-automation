@@ -2,11 +2,15 @@ from __future__ import annotations
 from engine.localization import message, current_language, render_with_language, render_in_run_language, output_language
 
 import logging
+import os
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
+
+from engine.server_mode import is_server_mode
+from engine.trading.sessions import scheduled_slot
 
 from apscheduler.schedulers.background import BackgroundScheduler as _BgScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -158,7 +162,31 @@ def _day_of_week(market: str, time_str: str) -> str:
     return "0-4"
 
 
+class _ExchangeTrigger(CronTrigger):
+    """Compute each next slot independently, including US half-days and DST."""
+    def __init__(self, market, configured):
+        super().__init__(timezone=_timezone())
+        self.market = market
+        self.configured = configured
+
+    def get_next_fire_time(self, previous_fire_time, now):
+        lower = (previous_fire_time + timedelta(seconds=1) if previous_fire_time else now).astimezone(self.timezone)
+        for offset in range(32):
+            anchor = _scheduled_datetime(lower + timedelta(days=offset), self.configured)
+            slot = scheduled_slot(self.market, self.configured, anchor)
+            if slot and slot >= lower:
+                return slot
+        return None
+
+
+def _server_slot(market, current, configured):
+    anchor = _scheduled_datetime(current, configured)
+    return scheduled_slot(market, configured, anchor) if is_server_mode() else anchor
+
+
 def _cron_trigger(market: str, time_str: str) -> CronTrigger:
+    if is_server_mode():
+        return _ExchangeTrigger(market, time_str)
     hour_text, minute_text = str(time_str).split(":", 1)
     return CronTrigger(
         day_of_week=_day_of_week(market, str(time_str)),
@@ -191,6 +219,8 @@ def _write_report(path: Path, title: str, content: str, generated_at: datetime, 
 
 
 def _action_label(action: Any) -> str:
+    if str(action).upper() == "WATCH":
+        return "Watch" if current_language() == "en" else "观察"
     return {'BUY': message('cycle.buy.increase'), 'SELL': message('cycle.sell.reduce'), 'HOLD': message('cycle.hold.wait')}.get(str(action or 'HOLD').upper(), message('cycle.hold.wait'))
 
 
@@ -254,6 +284,22 @@ def _fallback_report_text(cycle: Mapping[str, Any], cycle_type: str) -> str:
     return f"{cycle_type}{message('cycle.round.completed')}"
 
 
+def _record_runner_failure(market, context, cycle):
+    """Keep a failed slot visible even if the worker died before admission."""
+    if cycle.get("status") != "error" or not is_server_mode():
+        return
+    try:
+        from engine import analysis_runs
+        from engine.dsh_bridge import _cycle_id
+        key = _cycle_id(market, context)
+        if analysis_runs.get(key) is None:
+            analysis_runs.start_or_resume(dict(cycle_id=key, market=market, label=context["label"],
+                                               symbols=[], symbols_source="screening", submit=True))
+            analysis_runs.finish(dict(cycle_id=key, error=str(cycle.get("error") or "Worker failed")[:500]), failed=True)
+    except Exception:
+        logger.exception("Failed to record worker interruption for %s", market)
+
+
 @render_in_run_language
 def _build_report_content(cycle: Mapping[str, Any], cycle_type: str) -> str:
     summary = cycle.get("report_text")
@@ -261,7 +307,16 @@ def _build_report_content(cycle: Mapping[str, Any], cycle_type: str) -> str:
         content = summary.strip()
     else:
         content = _fallback_report_text(cycle, cycle_type)
-    return content + "\n\n" + _decision_section(cycle)
+    if cycle.get("automatic_retry"):
+        note = ("Automatic retry (2/2) after the first attempt returned no decision."
+                if cycle.get("output_language") == "en" else "首轮未形成决策，已自动补跑一次（2/2）。")
+        content = note + "\n\n" + content
+    from engine.analysis_reports import ballot_section
+    ballot = ballot_section(cycle)
+    if cycle.get("research_study"):
+        title = "Read-only closing study · No orders" if cycle.get("output_language")=="en" else "收盘对照研究 · 仅记录，不提交订单"
+        content = f"**{title} · {cycle['research_study']}**\n\n{content}"
+    return content + "\n\n" + _decision_section(cycle) + "\n".join(["", *ballot])
 
 
 @render_with_language
@@ -300,13 +355,10 @@ def _account_context(market: str) -> Dict[str, Any]:
 
 def _latest_macro_excerpt() -> str:
     try:
-        from engine.macro import DATA_ROOT, latest_dates, report_path
+        from engine.macro import latest_brief
 
-        dates = latest_dates(DATA_ROOT)
-        if not dates:
-            return ""
-        path = report_path(dates[0], DATA_ROOT)
-        return path.read_text(encoding="utf-8")[:6000] if path.exists() else ""
+        brief = latest_brief()
+        return brief["content"][:6000] if brief else ""
     except Exception:
         return ""
 
@@ -339,8 +391,16 @@ def _cycle_result_summary(cycle: Mapping[str, Any]) -> Dict[str, Any]:
         "degraded_mode": cycle.get("degraded_mode"),
         "control": cycle.get("control"),
         "audit_file": cycle.get("audit_file"),
+        "automatic_retry": cycle.get("automatic_retry", False),
         "fills": execution.get("fills", []),
     }
+
+
+def _run_slot(market, kind, context, scheduled_job):
+    if scheduled_job and is_server_mode() and not context.get("catch_up") and context.get("trigger", "scheduled") == "scheduled":
+        from engine.scheduled_retry import run_slot
+        return run_slot(market, kind, context, _run_engine_cycle)
+    return _run_engine_cycle(market, kind, context)
 
 
 def _run_intraday_job(
@@ -350,6 +410,7 @@ def _run_intraday_job(
     *,
     catch_up: bool = False,
     trigger: str = "scheduled",
+    scheduled_job: bool = False,
     now: Optional[datetime] = None,
     scheduled_at: Optional[datetime] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
@@ -379,7 +440,8 @@ def _run_intraday_job(
         }
         if progress_callback is not None:
             progress_callback("正在执行投资轮次（DSH 决策桥）…")
-        cycle = _run_engine_cycle(market, "intraday", context)
+        cycle = _run_slot(market, "intraday", context, scheduled_job)
+        _record_runner_failure(market, context, cycle)
         cycle.setdefault("output_language", context["output_language"])
         report_content = _build_report_content(cycle, "intraday")
         report_title = f"{market.upper()} {label} " + ("Full investment round report" if cycle["output_language"] == "en" else "完整投资轮次报告")
@@ -405,6 +467,7 @@ def _run_close_job(
     time_str: str,
     *,
     catch_up: bool = False,
+    scheduled_job: bool = False,
     now: Optional[datetime] = None,
     scheduled_at: Optional[datetime] = None,
 ) -> Dict[str, Any]:
@@ -438,13 +501,14 @@ def _run_close_job(
             "account": _account_context(market),
             "progress_callback": None,
         }
-        cycle = _run_engine_cycle(market, "close", context)
+        cycle = _run_slot(market, "close", context, scheduled_job)
+        _record_runner_failure(market, context, cycle)
         cycle.setdefault("output_language", context["output_language"])
         report_content = _build_report_content(cycle, "close")
         report_title = f"{market.upper()} " + ("Closing investment round report" if cycle["output_language"] == "en" else "收盘完整投资轮次报告")
         _write_report(path, report_title, report_content, current, catch_up, language=cycle["output_language"])
         notification = _deliver_completed_report(path, report_title, report_content, market, "close", language=cycle["output_language"])
-        reflection_meta = _record_reflection(
+        reflection_meta = {} if cycle.get("research_study") else _record_reflection(
             market, path, cycle, "catch-up" if catch_up else "scheduler-close"
         )
         logger.info("[CLOSE:%s] report written: %s", market, path)
@@ -476,11 +540,15 @@ def _build_intraday_job(market: str, time_str: str, label: str):
             logger.info("[INTRADAY:%s] skipped because operation_mode is manual", market)
             return
         current = _now()
+        slot = _server_slot(market, current, time_str) if is_server_mode() else _scheduled_reference(current, time_str)
+        if not slot or market not in cfg.enabled_markets:
+            return
         _run_intraday_job(
             market,
-            time_str,
-            label,
-            scheduled_at=_scheduled_reference(current, time_str),
+            slot.strftime("%H:%M"),
+            slot.strftime("%H%M") if is_server_mode() else label,
+            scheduled_at=slot,
+            scheduled_job=True,
         )
 
     return job
@@ -495,10 +563,14 @@ def _build_close_job(market: str, time_str: str):
             logger.info("[CLOSE:%s] skipped because operation_mode is manual", market)
             return
         current = _now()
+        slot = _server_slot(market, current, time_str) if is_server_mode() else _scheduled_reference(current, time_str)
+        if not slot or market not in cfg.enabled_markets:
+            return
         _run_close_job(
             market,
-            time_str,
-            scheduled_at=_scheduled_reference(current, time_str),
+            slot.strftime("%H:%M"),
+            scheduled_at=slot,
+            scheduled_job=True,
         )
 
     return job
@@ -537,14 +609,18 @@ def planned_catch_up(now: Optional[datetime] = None, markets: Optional[Sequence[
             time_text = str(time_str)
             if current.weekday() not in _expand_days(_day_of_week(market, time_text)):
                 continue
-            scheduled = _scheduled_datetime(current, time_text)
-            label = time_text.replace(":", "")
+            scheduled = _server_slot(market, current, time_text)
+            if not scheduled:
+                continue
+            label = scheduled.strftime("%H%M")
             age = (current - scheduled).total_seconds() / 60
             if 0 <= age <= grace and not _round_report_path(market, label, scheduled).exists():
                 planned.append({"kind": "intraday", "market": market, "time": time_text, "label": label, "scheduled": scheduled})
         close_time = str(cfg.close_time(market) or "")
         if close_time and current.weekday() in _expand_days(_day_of_week(market, close_time)):
-            scheduled = _scheduled_datetime(current, close_time)
+            scheduled = _server_slot(market, current, close_time)
+            if not scheduled:
+                continue
             age = (current - scheduled).total_seconds() / 60
             if 0 <= age <= grace and not _round_report_path(market, "close", scheduled).exists():
                 planned.append({"kind": "close", "market": market, "time": close_time, "label": "close", "scheduled": scheduled})
@@ -596,7 +672,7 @@ def run_catch_up(markets: Optional[Sequence[str]] = None, *, include_macro: bool
     return results
 
 
-def start(*, catch_up: bool = True) -> _BgScheduler:
+def start(*, catch_up: bool = True, include_macro: bool = True) -> _BgScheduler:
     executor_log = logging.getLogger("apscheduler.executors.default")
     if not any(isinstance(item, _QuietSettingsRefresh) for item in executor_log.filters):
         executor_log.addFilter(_QuietSettingsRefresh())
@@ -620,14 +696,33 @@ def start(*, catch_up: bool = True) -> _BgScheduler:
                 if close_time:
                     scheduler.add_job(_build_close_job(market, close_time), trigger=_cron_trigger(market, close_time), id=f"{market}-close", replace_existing=True)
 
-        macro_time = str(cfg.schedule.get("macro_daily_time", "08:00"))
-        macro_hour, macro_minute = (int(value) for value in macro_time.split(":", 1))
-        scheduler.add_job(
-            _run_macro_job,
-            trigger=CronTrigger(hour=macro_hour, minute=macro_minute, timezone=cfg.schedule.get("timezone", "Asia/Shanghai")),
-            id="macro-daily",
-            replace_existing=True,
-        )
+        if include_macro:
+            macro_time = str(cfg.schedule.get("macro_daily_time", "08:00"))
+            macro_hour, macro_minute = (int(value) for value in macro_time.split(":", 1))
+            scheduler.add_job(
+                _run_macro_job,
+                trigger=CronTrigger(hour=macro_hour, minute=macro_minute, timezone=cfg.schedule.get("timezone", "Asia/Shanghai")),
+                id="macro-daily",
+                replace_existing=True,
+            )
+        if is_server_mode():
+            from engine.trading.protection import monitor
+            from engine.scheduled_retry import recover_pending
+            scheduler.add_job(recover_pending, trigger="interval", minutes=1, id="scheduled-resume",
+                              max_instances=1, misfire_grace_time=30, coalesce=True)
+            from engine.analysis_rounds import recover_on_startup
+            from apscheduler.executors.pool import ThreadPoolExecutor
+            # Long model calls must not occupy the last slot of the protective worker.
+            if os.getenv("ATA_EXTERNAL_PROTECTION") != "1":
+                scheduler.add_executor(ThreadPoolExecutor(max_workers=1), alias="protection")
+                scheduler.add_job(monitor, trigger="interval", minutes=5, id="paper-protection",
+                                  executor="protection", max_instances=1, misfire_grace_time=60, coalesce=True)
+            from engine.research_paths import capture
+            scheduler.add_executor(ThreadPoolExecutor(max_workers=1), alias="comparison")
+            scheduler.add_job(capture, trigger="interval", minutes=5, id="watch-quotes",
+                              executor="comparison", max_instances=1, misfire_grace_time=60, coalesce=True)
+            scheduler.add_job(recover_on_startup, trigger="interval", minutes=10, id="scheduled-reconciliation",
+                              kwargs={"scheduled_only": True}, max_instances=1, misfire_grace_time=60, coalesce=True)
         scheduler.start()
         _active_scheduler = scheduler
         # Refresh independent scheduler processes after a Settings save. A
@@ -652,8 +747,9 @@ def start(*, catch_up: bool = True) -> _BgScheduler:
                         at = cfg.close_time(market)
                         if at:
                             scheduler.add_job(_build_close_job(market, str(at)), trigger=_cron_trigger(market, str(at)), id=f"{market}-close", replace_existing=True)
-                hour, minute = map(int, str(cfg.schedule.get("macro_daily_time", "08:00")).split(":"))
-                scheduler.add_job(_run_macro_job, trigger=CronTrigger(hour=hour, minute=minute, timezone=cfg.schedule.get("timezone", "Asia/Shanghai")), id="macro-daily", replace_existing=True)
+                if include_macro:
+                    hour, minute = map(int, str(cfg.schedule.get("macro_daily_time", "08:00")).split(":"))
+                    scheduler.add_job(_run_macro_job, trigger=CronTrigger(hour=hour, minute=minute, timezone=cfg.schedule.get("timezone", "Asia/Shanghai")), id="macro-daily", replace_existing=True)
                 revision = current
             except Exception:
                 logger.exception("Could not apply updated scheduler settings")
@@ -663,6 +759,7 @@ def start(*, catch_up: bool = True) -> _BgScheduler:
                 run_catch_up,
                 trigger="date",
                 run_date=_now() + timedelta(seconds=1),
+                kwargs={"include_macro": include_macro},
                 id="startup-catch-up",
                 replace_existing=True,
             )

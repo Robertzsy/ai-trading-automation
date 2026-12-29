@@ -18,6 +18,7 @@ import yaml
 from engine.atomic_write import write_text_atomic
 from engine.config import cfg
 from engine.localization import LocalizedError
+from engine.server_mode import is_server_mode
 
 _lock = threading.RLock()
 
@@ -147,6 +148,11 @@ def apply_config_changes(changes: Any) -> Dict[str, Any]:
                 normalized[path] = validator(value)
             except ValueError as exc:
                 raise LocalizedError("config.value", path=path, error=str(exc)) from exc
+
+        # Linux seeds the scheduler gate off. An explicit mode selection in
+        # Settings or chat must update that gate in the same write.
+        if is_server_mode() and "autonomous.operation_mode" in normalized:
+            normalized["schedule.auto_rounds_enabled"] = normalized["autonomous.operation_mode"] == "automatic"
 
         config_path = Path(cfg._path)
         document = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}

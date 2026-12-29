@@ -11,6 +11,10 @@ import LocalFileSystem from "@deepseek-ai/dsh-fs-local";
 import { registerAnalysisWorkflow } from "../../dsh-investment-tools/lib/analysis-workflow.js";
 
 const targets=Array.from({length:8},(_,i)=>"TEST"+i);
+const baseRoleNames = new Map([
+  ["技术分析师", "technical_analyst"], ["基本面分析师", "fundamentals_analyst"],
+  ["新闻分析师", "news_analyst"], ["市场情绪分析师", "sentiment_analyst"],
+]);
 function output(schema, key="", symbol="TEST0") {
   if(schema.enum)return schema.enum.includes("HOLD")?"HOLD":schema.enum[0];
   if(schema.const!==undefined)return schema.const;
@@ -32,14 +36,17 @@ for(const failure of [null,"base_research","research_debate","portfolio_draft","
   ctx.provide("analysisMeter",{begin(){},bind(){},async flush(){return {};}});
   ctx.provide("subagents",{getProvider(){return {capabilities:{outputSchema:true}};},async startActivation({request}){
     providerCalls++;
-    if (!failure) assert.match(request.prompt.map(block=>block.text??"").join(" "),/OUTPUT LANGUAGE CONTRACT: Write all generated prose fields/);
+    const prompt = request.prompt.map(block=>block.text??"").join(" ");
+    if (!failure) assert.match(prompt,/OUTPUT LANGUAGE CONTRACT: Write all generated prose fields/);
     const [softStage, softReason] = String(failure).split("/");
     if(inject && (currentStage===failure || (softReason && currentStage===softStage) || (failure==="partial-base" && currentStage==="base_research"))){
       inject=false;
       if(softReason || failure==="partial-base")return {childId:"bad-child",result:Promise.resolve({stopReason:softReason==="missing-structured"?"completed":softReason??"max-tokens",output:[]}),async dispose(){}};
       throw new Error("injected child infrastructure failure");
     }
-    return {childId:"synthetic-child-"+(++ids),result:Promise.resolve({stopReason:"completed",output:[],structured:output(request.outputSchema)}),async dispose(){}};
+    const structured = output(request.outputSchema, "", prompt.match(/只研究 (TEST\d+)/)?.[1]);
+    if (currentStage === "base_research") structured.role = baseRoleNames.get(prompt.match(/你是([^，]+)，/)?.[1]);
+    return {childId:"synthetic-child-"+(++ids),result:Promise.resolve({stopReason:"completed",output:[],structured}),async dispose(){}};
   }});
   const client={async get(path){
     if(path==="/api/config")return {config:{autonomous:{max_universe_size:20}}};
@@ -67,16 +74,20 @@ for(const failure of [null,"base_research","research_debate","portfolio_draft","
     const parent={id:"parent",session:{id:"parent",events:[],surface:{nodes:[]}}};parent.ctx=createScope(ctx,parent).ctx;ctx.agents.enter(parent);ctx.agents.announce(parent);
     const session=()=>{registerAnalysisWorkflow(ctx,client,(_ctx,name,_description,_schema,execute)=>tools.set(name,execute));return ()=>tools.get("investment_analysis_workflow")({market:"us",symbols:targets,cycle_id:state.cycle_id,submit:false},{agent:parent});};
     const first=session();
-    if(failure==="partial-base"){
+    if(failure==="partial-base" || failure==="base_research"){
       const result=await first();assert.equal(result.status,"ready_for_execution");
-      assert.match(result.warnings.join(" "),/TEST0.*基础研究不完整/);
-      assert.equal(state.decisions.some(row=>row.symbol==="TEST0"),false);
+      assert.match(result.warnings.join(" "),/TEST0.*3\/4.*50%/);
+      const observation = state.decisions.find(row=>row.symbol==="TEST0");
+      assert.equal(observation.action,"WATCH");
+      assert.equal(observation.confidence,.4);
+    }else if(String(failure).startsWith("research_debate/")){
+      assert.equal((await first()).status,"ready_for_execution");
+      assert.deepEqual(archives.research_debate.map(row=>row.symbol),targets);
+      const bullAttempts=targets.map(symbol=>providerLabels.filter(label=>label===symbol+":bull-r1").length);
+      assert.equal(bullAttempts.filter(count=>count===2).length,1);
+      assert.equal(bullAttempts.filter(count=>count===1).length,targets.length-1);
     }else if(failure){
       await assert.rejects(first());assert.equal(state.status,"failed");
-      if(String(failure).startsWith("research_debate/")){
-        assert.equal(providerLabels.includes("TEST0:bull-r1"),true);
-        assert.equal(providerLabels.includes("TEST0:research-manager"),false);
-      }
       if(String(failure).startsWith("risk_review/")){
         assert.equal(providerLabels.includes("risk-aggressive-r1"),true);
         assert.equal(providerLabels.includes("risk-manager"),false);
@@ -89,7 +100,7 @@ for(const failure of [null,"base_research","research_debate","portfolio_draft","
     }else{
       assert.equal((await first()).status,"ready_for_execution");assert.equal(providerCalls,70);
     }
-    assert.equal(Object.keys(state.checkpoints).length,5);assert.equal(state.decisions.length,failure==="partial-base"?7:8);
+    assert.equal(Object.keys(state.checkpoints).length,5);assert.equal(state.decisions.length,8);
     assert.equal(archives.base_research[1].analyses[0].summary.length,"合成软件故障测试".length*2500);
   }finally{await ctx.fiber.dispose();if(previous===undefined)delete process.env.ATA_AUTONOMOUS_ROUND;else process.env.ATA_AUTONOMOUS_ROUND=previous;}
 });

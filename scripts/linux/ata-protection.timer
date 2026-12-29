@@ -1,0 +1,10 @@
+[Unit]
+Description=Run paper protection every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:12
+AccuracySec=2s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

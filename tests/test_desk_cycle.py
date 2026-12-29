@@ -587,7 +587,11 @@ def test_desk_buy_report_carries_the_limit_from_accepted_risk(harness):
     assert "max_buy_price" not in accepted["decisions"][0]
 
 
-def test_real_dsh_serial_lead_keeps_one_session_without_delegation(harness, sdk_bridge, monkeypatch):
+@pytest.mark.parametrize("server_mode", [False, True], ids=["default", "server"])
+def test_real_dsh_serial_lead_keeps_one_session_without_delegation(harness, sdk_bridge, monkeypatch, server_mode):
+    if server_mode:
+        monkeypatch.setenv("ATA_SERVER_MODE", "1")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "offline-fixture-key")
     monkeypatch.setenv("ATA_DESK_FIXTURE_SERIAL_SEARCH", "1")
     cid = start(harness, "cyc-dsh-serial", symbols=["00700"], execution_mode="serial_lead")["cycle_id"]
     status = wait_for(harness.request, cid, ("completed", "failed", "escalated"), timeout=55)

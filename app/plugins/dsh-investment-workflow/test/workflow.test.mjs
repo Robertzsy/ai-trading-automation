@@ -199,8 +199,8 @@ test("symbols provenance is explicit and defaults honestly", () => {
 test("research validation and safe HOLD normalization are deterministic", () => {
   const rows = [{
     symbol: "HELD",
-    analyses: Array.from({ length: 4 }, (_, index) => ({ summary: "ok", evidence: [{ id: "E" + index }] })),
-  }, { symbol: "BROKEN", analyses: [{ summary: "missing evidence", evidence: [] }] }];
+    analyses: ["technical_analyst", "fundamentals_analyst", "news_analyst", "sentiment_analyst"].map((role, index) => ({ symbol: "HELD", role, summary: "ok", evidence: [{ id: "E" + index }] })),
+  }, { symbol: "BROKEN", analyses: [{ symbol: "BROKEN", role: "technical_analyst", summary: "missing evidence", evidence: [] }] }];
   const checked = validBaseResearch(rows, 4, 1, true);
   assert.deepEqual(checked.good.map((row) => row.symbol), ["HELD"]);
   assert.deepEqual(checked.failed, ["BROKEN"]);

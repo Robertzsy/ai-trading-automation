@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 from datetime import datetime
@@ -26,6 +27,8 @@ from engine.atomic_write import write_text_atomic
 from engine.config import cfg
 from engine.paths import runtime_dir
 from engine.trading.prices import normalize_buy_limit
+from engine.server_mode import is_server_mode
+from engine.trading.sessions import in_session, quote_fresh, exchange_time
 
 logger = logging.getLogger("ai-trading-automation.decisions")
 AUDIT_DIR = runtime_dir() / "trading" / "audit"
@@ -129,7 +132,7 @@ def _allowed_symbols(market: str, holdings: Sequence[str]) -> List[str]:
     return list(seen)
 
 
-def _fetch_prices(symbols: Sequence[str]) -> tuple[Dict[str, float], Dict[str, str], Dict[str, str]]:
+def _fetch_prices(symbols: Sequence[str], *, market="", timestamps=None) -> tuple[Dict[str, float], Dict[str, str], Dict[str, str]]:
     from engine.data import fetcher
 
     prices: Dict[str, float] = {}
@@ -137,14 +140,20 @@ def _fetch_prices(symbols: Sequence[str]) -> tuple[Dict[str, float], Dict[str, s
     names: Dict[str, str] = {}
     for symbol in symbols:
         try:
-            payload = fetcher.snapshot(symbol)
-            realtime = payload.get("realtime", {}) if isinstance(payload, Mapping) else {}
-            price = realtime.get("price")
-            if isinstance(price, (int, float)):
+            # A historical-data outage must not discard a usable live quote.
+            quote = fetcher.realtime(symbol, timeout=10) if market else fetcher.realtime(symbol)
+            if market:
+                if timestamps is not None:
+                    timestamps[symbol] = quote.get("time")
+                if not quote_fresh(market, quote.get("time"), _now()):
+                    errors[symbol] = "非当前交易时段报价、缺时间戳或延迟超过5分钟"
+                    continue
+            price = quote.get("price")
+            if isinstance(price, (int, float)) and not isinstance(price, bool) and math.isfinite(price) and price > 0:
                 prices[symbol] = float(price)
             else:
-                errors[symbol] = "行情缺失现价"
-            name = realtime.get("name")
+                errors[symbol] = str(quote.get("error") or "行情缺失现价")[:200]
+            name = quote.get("name")
             if name:
                 names[symbol] = str(name)[:60]
         except Exception as exc:  # noqa: BLE001 - per-symbol degradation
@@ -341,10 +350,13 @@ def submit_decisions(
         bound_run = None
     allowed = _allowed_symbols(market, holdings)
     if bound_run is not None:
+        if bound_run.get("research_study"):
+            _release_claim(dedupe_key)
+            raise RuntimeError("只读对照研究禁止提交 / Study results cannot be submitted")
         if bound_run.get("submit") and requested_by == "dsh-analysis-workflow":
             cfg.reload_if_changed()
             automatic = cfg.autonomous
-            if (automatic.get("enabled") is not True or automatic.get("auto_execute") is not True
+            if (state.get("paused") or market not in cfg.enabled_markets or automatic.get("enabled") is not True or automatic.get("auto_execute") is not True
                     or automatic.get("operation_mode", "automatic") != "automatic"
                     or cfg.schedule.get("auto_rounds_enabled", True) is not True
                     or (bound_run.get("catch_up") and automatic.get("trade_on_catch_up") is not True)):
@@ -369,9 +381,29 @@ def submit_decisions(
 
     progress("获取行情…")
     symbols = list(dict.fromkeys([item["symbol"] for item in normalized_decisions] + holdings))
-    prices, market_data_errors, security_names = _fetch_prices(symbols)
+    live = is_server_mode()
+    timestamps = {}
+    closed = live and not in_session(market, _now())
+    if closed:
+        prices, market_data_errors, security_names = {}, {}, {}
+    elif live:
+        prices, market_data_errors, security_names = _fetch_prices(symbols, market=market, timestamps=timestamps)
+        current = _now()
+        closed = not in_session(market, current)
+    else:
+        prices, market_data_errors, security_names = _fetch_prices(symbols)
     missing_price = [item["symbol"] for item in normalized_decisions if item["symbol"] not in prices]
-    if missing_price:
+    if missing_price and not live:
+        logger.warning(
+            "[DECISIONS:%s] unavailable execution quotes for %s: %s",
+            market, dedupe_key,
+            {symbol: market_data_errors.get(symbol, "missing quote") for symbol in missing_price},
+        )
+        if bound_run is not None:
+            try:
+                analysis_runs.record_quote_block(dedupe_key, missing_price)
+            except OSError:
+                logger.exception("[DECISIONS:%s] could not record execution quote block for %s", market, dedupe_key)
         # Transient data gap: release the claim so the same key can retry.
         _release_claim(dedupe_key)
         raise ValueError(f"以下标的前置行情缺失，拒绝执行：{', '.join(missing_price[:10])}")
@@ -379,17 +411,48 @@ def submit_decisions(
     progress("硬风控重算仓位…")
     from engine.trading.risk import build_orders
 
-    risk = build_orders(
-        normalized_decisions,
+    # A missing mark blocks new exposure; current held quotes may still
+    # generate protective exits. Never manufacture a closed-session fill.
+    invalid_entries = {}
+    for item in (bound_run or {}).get("decisions", []):
+        if item.get("action") == "BUY" and item.get("downside_stop") is not None:
+            stop = item["downside_stop"]
+            if isinstance(stop, (int, float)) and prices.get(item.get("symbol"), math.inf) <= stop:
+                invalid_entries[item["symbol"]] = "最新价已触及研究失效价，不再买入"
+    if live and not closed and (bound_run or {}).get("scheduled_slot") and market == "us":
+        from engine.investment.mandate import round_policy
+        from engine.trading.protection import protection_gap
+        policy = bound_run.get("research_policy")
+        reason = None
+        fresh_policy = round_policy(market, cfg, get_mandate())
+        if policy and (any(policy.get(k) != v for k, v in fresh_policy.items())
+                       or fresh_policy != round_policy(market, cfg, mandate)):
+            reason = "本轮研究后策略或执行限额已变化，暂停新增仓位"
+        elif protection_gap(market, current):
+            reason = "持仓保护记录缺失、超时或行情不完整，暂停新增仓位"
+        if reason:
+            logger.warning("[DECISIONS:%s] %s", market, reason)
+            for row in normalized_decisions:
+                if row["action"] == "BUY":
+                    invalid_entries.setdefault(row["symbol"], reason)
+    unpriced = set(holdings) - prices.keys()
+    blocked = [d for d in normalized_decisions if d["symbol"] not in prices or
+               (d["action"] == "BUY" and (unpriced or d["symbol"] in invalid_entries))] if live else []
+    risk = {"orders": [], "rejected": [{"reason": "非交易时段，保留分析，不撮合、不延后执行"}]} if closed else build_orders(
+        [d for d in normalized_decisions if d not in blocked],
         account=account_data,
         prices=prices,
         allowed_symbols=allowed,
         market_config=market_config,
         autonomous_config=auto,
         trading_config=trading,
-        now=current,
+        now=exchange_time(market, current) if live else current,
     )
 
+    if not closed:
+        for decision in blocked:
+            risk["rejected"].append({"decision": decision, "reason": market_data_errors.get(
+                decision["symbol"], invalid_entries.get(decision["symbol"], "持仓行情不全，暂不增加仓位"))})
     progress("模拟撮合…")
     from engine.trading.broker import execute_orders
 
@@ -404,6 +467,8 @@ def submit_decisions(
         security_names=security_names,
         idempotency_key=dedupe_key,
         decision_fingerprint=fingerprint,
+        **({"expected_account": account_data, "quote_times": timestamps,
+            "automatic": bool(bound_run and bound_run.get("submit"))} if live else {}),
     )
 
     # From here the broker receipt already owns durability: nothing below may
@@ -422,9 +487,28 @@ def submit_decisions(
         "allowed_universe": allowed,
         "prices": {key: value for key, value in prices.items()},
         "market_data_errors": market_data_errors,
+        "quote_times": timestamps,
         "risk": risk,
         "execution": execution,
     }
+    if (bound_run or {}).get("research_policy") and market == "us":
+        # Reconstruct comparisons from this cycle's own constraints and quote timestamps.
+        # No access to operational portfolio state is needed by the offline evaluator.
+        def subset(values, names):
+            return {key: values[key] for key in names.split() if key in values}
+        payload["comparison"] = {
+            "auto": subset(auto, "max_position_pct max_total_position_pct max_order_value_pct "
+                                 "max_cycle_turnover_pct max_orders_per_cycle min_confidence"),
+            "trading": subset(trading, "max_daily_trades"),
+            "market": {
+                "risk": subset(market_config.get("risk", {}), "single_stock_max_pct max_drawdown_pct "
+                               "min_cash_reserve_pct hard_stop_pct trailing_stop_pct take_profit_1_pct "
+                               "take_profit_2_pct take_profit_1_sell_ratio take_profit_2_sell_ratio"),
+                "trading": subset(market_config.get("trading", {}), "commission_rate stamp_tax stamp_tax_side "
+                                  "lot_size slippage price_decimals"),
+            },
+            "blocked": [item["symbol"] for item in blocked],
+        }
     audit_path: Optional[Path] = None
     try:
         audit_path = _write_audit(payload)
@@ -435,7 +519,7 @@ def submit_decisions(
         "screening": {"selected_symbols": []},
         "account_before": {"holdings": [{"code": code} for code in holdings]},
         "chair": {"decisions": normalized_decisions},
-        "execution": execution,
+        "execution": {**execution, "rejected": risk.get("rejected", []) + execution.get("rejected", [])},
         "mandate": mandate,
         "status": "generated",
     }

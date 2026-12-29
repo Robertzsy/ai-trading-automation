@@ -26,6 +26,10 @@ def _now(value: Optional[datetime] = None) -> datetime:
 
 
 def _session_active(market: str, current: datetime, sessions: List[Mapping[str, Any]]) -> bool:
+    from engine.server_mode import is_server_mode
+    if is_server_mode():
+        from engine.trading.sessions import in_session
+        return in_session(market, current)
     from engine.scheduler import _day_of_week, _expand_days
 
     if current.weekday() not in _expand_days(_day_of_week(market, current.strftime("%H:%M"))):

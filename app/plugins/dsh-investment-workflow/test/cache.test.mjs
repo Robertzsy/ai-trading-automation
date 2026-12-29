@@ -98,6 +98,44 @@ test("four base roles receive the identical evidence prefix and original schema"
   assert(calls.every(call => !call.prompt.includes('不超过 600 字') && !call.prompt.includes('只有关键材料缺失')));
 });
 
+test("a refetch changes only the runtime tail, never the cached evidence prefix", async () => {
+  const build = () => ({
+    symbol: '00700', market: 'hk', schema_version: 1,
+    fundamentals: {
+      ok: true, provider: 'akshare:em', status: 'ok',
+      cached: false, fetched_at: '2026-10-09T16:45:17+00:00', degraded: false,
+      attempts: [{ provider: 'akshare:em', status: 'selected', elapsed_ms: 2390 }],
+      records: [{ period: '2026Q2', metrics: { revenue: { value: 1, unit: 'CNY' } } }],
+    },
+    history: { ok: true, count: 60, elapsed_ms: 812, attempts: ['history'], data: [{ close: 1 }] },
+    news: { status: 'ok', items: [{ title: '公告', source_url: 'https://example.com/a' }] },
+    daily_events: [{ event: '财报预约披露' }],
+    snapshot: { price: 1 },
+  });
+  const args = refPacket => ({ symbols: ['00700'], market: 'hk', roles: ['technical_analyst'],
+    role_instructions: { technical_analyst: '技术' }, packets: { '00700': refPacket } });
+  const first = await runScript('base_research', args(build()), () => ({ summary: 'ok' }));
+  const refetched = build();
+  refetched.fundamentals.cached = true;
+  refetched.fundamentals.fetched_at = '2026-10-10T01:23:45+00:00';
+  refetched.fundamentals.attempts[0].elapsed_ms = 3456;
+  refetched.history.elapsed_ms = 999;
+  refetched.history.attempts = ['history', 'history-retry'];
+  const second = await runScript('base_research', args(refetched), () => ({ summary: 'ok' }));
+
+  const stable = call => call.prompt.split('</shared_evidence>')[0];
+  assert.equal(stable(first.calls[0]), stable(second.calls[0]));
+  const evidence = JSON.parse(first.calls[0].prompt.split('<shared_evidence>\n')[1].split('\n</shared_evidence>')[0]);
+  assert.deepEqual(evidence.fundamentals.records, refetched.fundamentals.records);
+  assert.equal(evidence.fundamentals.cached, undefined);
+  assert.equal(evidence.history.elapsed_ms, undefined);
+  assert.match(first.calls[0].prompt, /<runtime_metadata>\{"fundamentals":\{"attempts":\[.*"cached":false.*"fetched_at":"2026-10-09T16:45:17\+00:00"/);
+  assert.match(second.calls[0].prompt, /<runtime_metadata>\{"fundamentals":\{"attempts":\[.*"cached":true/);
+  // Stable facts stay ahead of intraday and news material so a new headline or price tick is the last byte to change.
+  const order = ['"fundamentals"', '"history"', '"snapshot"', '"daily_events"', '"news"'].map(key => evidence && first.calls[0].prompt.indexOf(key));
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+});
+
 test("research manager retains every debate round and shares exactly the same base material", async () => {
   const { calls } = await runScript('research_debate', { research: [{ symbol:'00700', analyses:[{ evidence:[{id:'E1'}] }] }], rounds:3, mandate:{}, holdings:{} }, options => options.label.includes('manager') ? { verdict:'HOLD' } : { side:options.label, thesis:'理由'.repeat(2500) + '反证：订单取消', evidence_ids:['E1'] });
   assert.equal(calls.length, 8);

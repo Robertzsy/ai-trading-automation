@@ -6,7 +6,8 @@ scheduler lifecycle with a fake cycle runner registered through
 """
 from __future__ import annotations
 
-from datetime import datetime
+import json
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -87,6 +88,68 @@ def test_bundled_macro_scripts_write_runtime_macro_by_default():
     assert "execFileSync" in run
 
 
+def test_macro_refresh_publishes_each_run_and_keeps_last_success_on_failure(monkeypatch, tmp_path):
+    from engine.screening.daily_signals import load_daily
+
+    titles = iter(["第一份当天新闻", "第二份当天新闻"])
+    original_quotes = [{"code": "HSI", "price": 26000, "quote_time": 1786503600}]
+
+    def generate(root, mode, as_of, *, timezone_name):
+        assert mode == "--as-of" and timezone_name == "Asia/Shanghai"
+        at = datetime.fromisoformat(as_of)
+        day = at.date().isoformat()
+        title = next(titles)
+        previous = root / "previous-index-quotes.json"
+        if title == "第二份当天新闻":
+            assert json.loads(previous.read_text(encoding="utf-8")) == original_quotes
+        (root / "news").mkdir()
+        (root / "daily").mkdir()
+        (root / "news" / f"{day}.json").write_text(json.dumps({
+            "as_of": as_of,
+            "window": {"endDate": day, "end": int(at.timestamp())},
+            "news": [{"title": title, "time": int(at.timestamp())}],
+            "market_data": {"indices": original_quotes if title == "第一份当天新闻" else []},
+        }), encoding="utf-8")
+        macro.report_path(day, root).write_text(title, encoding="utf-8")
+
+    monkeypatch.setattr(macro, "_generate", generate)
+    first = macro.run_refresh(data_root=tmp_path)
+    second = macro.run_refresh(data_root=tmp_path)
+    first_at = datetime.fromisoformat(first["available_at"]).astimezone(ZoneInfo("Asia/Shanghai"))
+    assert first["report"] != second["report"]
+    assert macro.latest_brief(data_root=tmp_path, cutoff=first_at)["content"] == "第一份当天新闻"
+    assert macro.latest_brief(data_root=tmp_path)["content"] == "第二份当天新闻"
+    assert load_daily(first_at, tmp_path / "news")["events"][0]["summary"] == "第一份当天新闻"
+
+    def fail(root, *args, **kwargs):
+        previous = root / "previous-index-quotes.json"
+        assert json.loads(previous.read_text(encoding="utf-8")) == original_quotes
+        raise RuntimeError("fixture provider unavailable")
+
+    monkeypatch.setattr(macro, "_generate", fail)
+    with pytest.raises(RuntimeError, match="fixture provider unavailable"):
+        macro.run_refresh(data_root=tmp_path)
+    assert macro.latest_brief(data_root=tmp_path)["content"] == "第二份当天新闻"
+    assert len(list((tmp_path / "intraday").glob("*.json"))) == 2
+
+
+def test_macro_cutoff_uses_market_date_across_beijing_midnight(monkeypatch, tmp_path):
+    from engine.desk.data import canonical_macro
+
+    monkeypatch.setattr(macro, "DATA_ROOT", tmp_path)
+    directory = tmp_path / "intraday"
+    directory.mkdir()
+    (directory / "20261202T163000000000Z.json").write_text(json.dumps({
+        "window": {"endDate": "2026-12-03"}, "as_of": "2026-12-02T16:29:00Z",
+        "available_at": "2026-12-02T16:30:00Z", "content": "US midday briefing",
+    }), encoding="utf-8")
+    ny = ZoneInfo("America/New_York")
+    early = canonical_macro("2026-12-02", market="us", cutoff=datetime(2026, 12, 2, 11, 29, tzinfo=ny))
+    ready = canonical_macro("2026-12-02", market="us", cutoff=datetime(2026, 12, 2, 11, 31, tzinfo=ny))
+    assert early["date"] is None
+    assert ready["date"] == "2026-12-02" and ready["content"] == "US midday briefing"
+
+
 def test_startup_catch_up_finds_missed_cn_rounds(monkeypatch, tmp_path):
     monkeypatch.setattr(scheduler, "REPORT_DIR", tmp_path)
     now = datetime(2026, 8, 11, 13, 28, tzinfo=ZoneInfo("Asia/Shanghai"))
@@ -98,6 +161,37 @@ def test_startup_catch_up_finds_missed_cn_rounds(monkeypatch, tmp_path):
     scheduler._round_report_path("cn", "0930", now).write_text("done", encoding="utf-8")
     planned = scheduler.planned_catch_up(now, ["cn"])
     assert [item["label"] for item in planned] == ["1030", "1300"]
+
+
+def test_future_only_scheduler_applies_the_round_gate_without_adding_macro_or_catchup(monkeypatch, tmp_path):
+    timezone = ZoneInfo("Asia/Shanghai")
+    now = datetime.now(timezone)
+    intraday = (now + timedelta(hours=1)).strftime("%H:%M")
+    closing = (now + timedelta(hours=2)).strftime("%H:%M")
+    settings = {
+        "timezone": str(timezone), "weekdays_only": False, "auto_rounds_enabled": True,
+        "intraday_rounds": {"us": [intraday]}, "close_rounds": {"us": closing},
+    }
+    monkeypatch.setattr(scheduler, "SCHEDULER_LOCK", tmp_path / "scheduler.lock")
+    monkeypatch.setitem(scheduler.cfg.raw, "schedule", settings)
+    monkeypatch.setitem(scheduler.cfg.raw, "markets", {"enable": ["us"]})
+    monkeypatch.setitem(scheduler.cfg.raw, "autonomous", {"enabled": True, "operation_mode": "automatic"})
+
+    background = scheduler.start(catch_up=False, include_macro=False)
+    try:
+        expected = {"us-" + intraday.replace(":", ""), "us-close", "settings-refresh"}
+        assert {job.id for job in background.get_jobs()} == expected
+        assert background.get_job("us-close").next_run_time > now
+
+        refresh = background.get_job("settings-refresh").func
+        settings["auto_rounds_enabled"] = False
+        refresh()
+        assert [job.id for job in background.get_jobs()] == ["settings-refresh"]
+        settings["auto_rounds_enabled"] = True
+        refresh()
+        assert {job.id for job in background.get_jobs()} == expected
+    finally:
+        background.shutdown()
 
 
 def test_decision_report_covers_candidates_holdings_and_fills():

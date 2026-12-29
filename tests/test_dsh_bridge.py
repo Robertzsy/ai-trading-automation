@@ -271,6 +271,36 @@ def test_session_patch_prefers_explicit_engine_url(monkeypatch, tmp_path):
     assert written.parent == tmp_path / "out"
 
 
+def test_server_round_uses_environment_credentials_and_deployed_home(monkeypatch, tmp_path):
+    app = _app_with_credentials_patch(tmp_path)
+    home = tmp_path / "server-data"
+    home.mkdir()
+    (home / ".credentials.yaml").write_text("DEEPSEEK_API_KEY: stale\n", encoding="utf-8")
+    _pin_home(monkeypatch, tmp_path / "migrated-windows-home")
+    monkeypatch.setenv("AI_TRADING_AUTOMATION_DATA_DIR", str(home))
+    monkeypatch.setenv("ATA_SERVER_MODE", "1")
+    monkeypatch.setenv("ATA_ACCESS_TOKEN", "fixture-engine-token")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-model-key")
+    captured = {}
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured["env"] = kwargs["env"]
+        return subprocess.CompletedProcess(command, 0, stdout=b"ok", stderr=b"")
+
+    monkeypatch.setattr(dsh_bridge, "run_headless", fake_run)
+    _runner(tmp_path).run_analysis_round("hk", symbols=["00700"], symbols_source="user",
+                                       label="server", submit=False, cycle_id="server-test")
+    command, env = captured["command"], captured["env"]
+    assert str(app / "profiles/patches/environment-credentials.yml") in command
+    assert str(app / "profiles/patches/linux-server-tools.yml") in command
+    assert not any("dpapi" in arg for arg in command)
+    assert env["DEEPSEEK_API_KEY"] == "fixture-model-key"
+    assert env["DSH_PERMISSION_MODE"] == "read-only"
+    assert Path(env["DSH_HOME"]) == home / "agent-home"
+    assert not (home / "agent-home/.credentials.yaml").exists()
+
+
 def test_runner_folds_engine_audit_into_result(monkeypatch, tmp_path):
     (tmp_path / "app" / "node_modules" / "@deepseek-ai" / "dsh" / "lib").mkdir(parents=True)
     (tmp_path / "app" / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js").write_text("", encoding="utf-8")

@@ -47,6 +47,7 @@ test("every base role must be unique and cite a registered actual source", () =>
   const value = [{ symbol: "AAPL", analyses: roles.map(role => ({ symbol: "AAPL", role, summary: "gap", stance: "unknown", confidence: .1,
     evidence: [{ id: "quote-a", title: "quote", source: "investment_market_snapshot", claim: "price" }], risks: [], data_quality: "gap" })) }];
   assert.doesNotThrow(() => validateStage("base_research", value, schemas, ["AAPL"], registry));
+  assert.doesNotThrow(() => validateStage("base_research", [{ symbol: "AAPL", analyses: value[0].analyses.slice(0, 3) }], schemas, ["AAPL", "MSFT"], registry));
   const wrong = structuredClone(value); wrong[0].analyses[0].evidence[0].source = "https://invented.invalid";
   assert.throws(() => validateStage("base_research", wrong, schemas, ["AAPL"], registry), /无法追溯/);
   value[0].analyses[0].role = "news_analyst";

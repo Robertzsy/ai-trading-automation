@@ -78,6 +78,9 @@ def execute_orders(
     security_names: Optional[Mapping[str, str]] = None,
     idempotency_key: str = "",
     decision_fingerprint: str = "",
+    expected_account: Optional[Mapping[str, Any]] = None,
+    quote_times: Optional[Mapping[str, str]] = None,
+    automatic: bool = False,
 ) -> Dict[str, Any]:
     """Fill approved orders against the supplied reference price.
 
@@ -126,6 +129,26 @@ def execute_orders(
             history: List[Dict[str, Any]] = account.setdefault("tradeHistory", [])
             fills: List[Dict[str, Any]] = []
             rejected: List[Dict[str, Any]] = []
+
+            if expected_account is not None and account != expected_account:
+                rejected.append({"reason": "账户已变更，拒绝按旧持仓撮合"})
+                orders, mark_prices, equity_snapshot = [], {}, None
+            if quote_times is not None:
+                from engine.trading.sessions import in_session, quote_fresh
+                from engine.trading.protection import execution_allowed
+                now = datetime.now(now.tzinfo)
+                timestamp = now.isoformat(timespec="seconds")
+                date = now.date().isoformat()
+                if not in_session(market, now) or not execution_allowed(market, automatic):
+                    if orders:
+                        rejected.append({"reason": "交易时段结束或执行授权已关闭"})
+                    orders, mark_prices, equity_snapshot = [], {}, None
+                mark_prices = {symbol: price for symbol, price in (mark_prices or {}).items()
+                               if quote_fresh(market, quote_times.get(symbol), now)}
+                if any(order["symbol"] not in mark_prices for order in orders):
+                    rejected.extend({"order": dict(order), "reason": "撮合前行情过期"}
+                                    for order in orders if order["symbol"] not in mark_prices)
+                    orders = [order for order in orders if order["symbol"] in mark_prices]
 
             for holding in holdings:
                 symbol = str(holding.get("code", "")).upper()

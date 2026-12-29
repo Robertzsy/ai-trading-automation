@@ -88,7 +88,11 @@ test("generated scripts retain every role and round, collect raw briefs and pass
   assert.equal(risk.calls.length,10);assert.equal(risk.result.data.views.length,9);
   assert.equal(risk.result.briefs.length,10);
   for(const stage of ["portfolio_draft","final_decision"]){const result=await run(stage,{portfolio:{},mandate:{},recommendations:[],risk:{}},()=>({summary:"OK",decisions:[]}));assert.equal(result.calls.length,1);}
-  await assert.rejects(()=>run("base_research",{symbols:[symbol],market:"hk",roles,role_instructions:{},packets},()=>null),/role failed/);
+  const partial=await run("base_research",{symbols:[symbol],market:"hk",roles,role_instructions:{},packets},options=>{
+    const role=options.label.split(":")[1];
+    return role==="news_analyst" ? null : brief(role);
+  });
+  assert.equal(partial.result.data[0].analyses.length,3);
 });
 test("brief trial cannot silently combine other experiments",()=>{
   assert.throws(()=>registerAnalysisWorkflow({}, {}, ()=>{}, {researchBriefs:true,researchRoles:true}),/试验/);
@@ -97,7 +101,7 @@ test("binding errors remain diagnosable when the real SDK pipeline drops a faile
   const result=await run("base_research",{symbols:[symbol],market:"hk",roles:["fundamentals_analyst"],role_instructions:{},packets},()=>{
     const row=brief();row.arguments[0].evidence_refs=["F-hk-00700-news#/news/items/0/title"];return row;
   },true);
-  assert.equal(result.result.data.length,0);
+  assert.equal(result.result.data[0].analyses.length,0);
   assert.equal(result.result.briefs.length,1);
   assert.equal(result.result.errors.length,1);
   assert.match(result.result.errors[0].error,/missing or unsafe/);

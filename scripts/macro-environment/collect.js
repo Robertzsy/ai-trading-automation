@@ -311,7 +311,7 @@ async function fetchChannel(channel, pageCount) {
 
 const THS_PAGES = 10; // 同花顺每页20条，10页=200条，覆盖晚报一天
 
-async function fetch10jqka(pageCount, timeWindow) {
+async function fetch10jqka(pageCount, timeWindow, requireTimestamp) {
   const allNews = [];
   const fallbackTimestamp = Math.floor((timeWindow.start + timeWindow.end) / 2); // 无时间字段时归入目标日报窗口中点
 
@@ -326,18 +326,19 @@ async function fetch10jqka(pageCount, timeWindow) {
       for (const item of list) {
         const title = item.title || '';
         const intro = item.digest || '';
-        // 同花顺 seq 是新闻序列号，不是 Unix 时间戳；优先使用真实时间字段，缺失时归入目标窗口中点
+        // 同花顺 seq 是新闻序列号。滚动模式只收录有发布时间的新闻。
         const rawTime = item.ctime || item.time || item.publish_time || item.publishTime || item.showTime || item.date;
-        const parsedDate = rawTime ? new Date(String(rawTime).replace(/-/g, '/')) : null;
-        const timestamp = parsedDate && !isNaN(parsedDate.getTime())
-          ? Math.floor(parsedDate.getTime() / 1000)
-          : fallbackTimestamp;
+        const text = String(rawTime || '');
+        const epoch = /^\d{10}(?:\d{3})?$/.test(text) ? Number(text.slice(0, 10)) : NaN;
+        const timestamp = Number.isFinite(epoch) ? epoch : Math.floor(Date.parse(text) / 1000);
+        if (requireTimestamp && !Number.isFinite(timestamp)) continue;
+        const published = Number.isFinite(timestamp) ? timestamp : fallbackTimestamp;
         const { categories, sectors } = classifyNews(title, intro);
 
         allNews.push({
           id: md5(item.id || title),
-          time: timestamp,
-          date: formatDate(new Date(timestamp * 1000)),
+          time: published,
+          date: formatDate(new Date(published * 1000)),
           title,
           intro,
           summary: intro.slice(0, 200),
@@ -364,7 +365,12 @@ async function fetch10jqka(pageCount, timeWindow) {
 
 // ========================= 主采集入口（带降级）=========================
 
-async function collectAllNews(pageCount, timeWindow) {
+function inWindow(item, window) {
+  const time = Number(item.time);
+  return time >= window.start && time <= window.end;
+}
+
+async function collectAllNews(pageCount, timeWindow, rolling) {
   // 先尝试新浪
   const channelResults = await Promise.all(
     CHANNELS.map(ch => fetchChannel(ch, pageCount))
@@ -374,9 +380,9 @@ async function collectAllNews(pageCount, timeWindow) {
   console.error(`📥 新浪采集 ${allNews.length} 条`);
 
   // 如果新浪采集失败（所有频道都返回空），降级到同花顺
-  if (allNews.length === 0) {
+  if (allNews.length === 0 || (rolling && !allNews.some(item => inWindow(item, timeWindow)))) {
     console.error('⚠️  新浪采集为空，降级到同花顺...');
-    allNews = await fetch10jqka(THS_PAGES, timeWindow);
+    allNews = await fetch10jqka(THS_PAGES, timeWindow, rolling);
     console.error(`📥 同花顺降级采集 ${allNews.length} 条`);
   }
 
@@ -442,56 +448,53 @@ function similarity(a, b) {
 
 // ========================= 东方财富行情 =========================
 
-async function fetchMarketData() {
-  try {
-    // 大盘指数
-    const indexResp = await httpGetJSON(
-      'https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&secids=1.000001,0.399001,1.000688,0.399006&fields=f2,f3,f4,f5,f6,f12,f14'
-    );
+async function fetchMarketData(rolling) {
+  const base = 'https://push2.eastmoney.com/api/qt/';
+  const read = async (url, label) => {
+    try {
+      const rows = (await httpGetJSON(base + url))?.data?.diff;
+      return Array.isArray(rows) ? rows : [];
+    } catch (err) {
+      console.error(`  获取${label}失败:`, err.message);
+      return [];
+    }
+  };
 
-    // 行业板块涨跌 TOP10
-    const sectorResp = await httpGetJSON(
-      'https://push2.eastmoney.com/api/qt/clist/get?cb=&fid=f3&po=1&pz=10&pn=1&np=1&fltt=2&fs=m:90+t:2&fields=f2,f3,f4,f12,f14'
-    );
-
-    const sectorBottom = await httpGetJSON(
-      'https://push2.eastmoney.com/api/qt/clist/get?cb=&fid=f3&po=0&pz=10&pn=1&np=1&fltt=2&fs=m:90+t:2&fields=f2,f3,f4,f12,f14'
-    );
-
-    const indices = (indexResp?.data?.diff || []).map(item => ({
-      code: item.f12,
-      name: item.f14,
-      price: item.f2,
-      change_pct: item.f3,
-      change_val: item.f4,
-      volume: item.f5,
-      amount: item.f6,
-    }));
-
-    const topSectors = (sectorResp?.data?.diff || []).map(item => ({
-      code: item.f12,
-      name: item.f14,
-      price: item.f2,
-      change_pct: item.f3,
-    }));
-
-    const bottomSectors = (sectorBottom?.data?.diff || []).map(item => ({
-      code: item.f12,
-      name: item.f14,
-      price: item.f2,
-      change_pct: item.f3,
-    }));
-
-    return { indices, topSectors, bottomSectors };
-  } catch (err) {
-    console.error('  获取行情数据失败:', err.message);
-    return { indices: [], topSectors: [], bottomSectors: [] };
+  let indexCodes = '1.000001,0.399001,1.000688,0.399006';
+  if (rolling) indexCodes += ',100.HSI,100.SPX,100.DJIA,100.NDX';
+  const indexQuery = `ulist.np/get?fltt=2&secids=${indexCodes}&fields=f2,f3,f4,f5,f6,f12,f14,f124`;
+  const sectors = 'clist/get?cb=&fid=f3&pz=10&pn=1&np=1&fltt=2&fs=m:90+t:2&fields=f2,f3,f4,f12,f14';
+  let [indexRows, gainers, decliners] = await Promise.all([
+    read(indexQuery, '指数'),
+    read(sectors + '&po=1', '上涨板块'),
+    read(sectors + '&po=0', '下跌板块'),
+  ]);
+  if (rolling && !indexRows.some(item => Number(item.f2) > 0)) {
+    await sleep(750);
+    indexRows = await read(indexQuery, '指数重试');
   }
+  const quote = item => ({ code: item.f12, name: item.f14, price: item.f2, change_pct: item.f3 });
+  const indices = indexRows.filter(item => Number(item.f2) > 0).map(item => ({
+    ...quote(item), change_val: item.f4, volume: item.f5, amount: item.f6, quote_time: item.f124,
+  }));
+  const previousFile = path.join(DATA_ROOT, 'previous-index-quotes.json');
+  if (rolling && fs.existsSync(previousFile)) {
+    const present = new Set(indices.map(row => row.code));
+    const previous = JSON.parse(fs.readFileSync(previousFile, 'utf-8'));
+    indices.push(...previous.filter(row => !present.has(row.code) && Number(row.quote_time) > 0)
+      .map(row => ({...row, carried_forward: true})));
+  }
+  return { indices, topSectors: gainers.map(quote), bottomSectors: decliners.map(quote) };
 }
 
 // ========================= 主流程 =========================
 
-function getTimeWindow(period, refDate) {
+function getTimeWindow(period, refDate, asOf) {
+  if (asOf) {
+    const end = Math.floor(asOf.getTime() / 1000);
+    const start = end - 24 * 60 * 60;
+    return { start, end, startDate: formatDate(new Date(start * 1000)), endDate: formatDate(asOf) };
+  }
   // 所有报告均面向"已完成的时间周期"：
   // daily  = 昨天
   // weekly = 上周（周一~周日）
@@ -564,13 +567,18 @@ async function main() {
   const period = args[0] || 'daily';
   const dateIdx = args.indexOf('--date');
   const refDate = dateIdx !== -1 ? parseDate(args[dateIdx + 1]) : new Date();
+  const asOfIndex = args.indexOf('--as-of');
+  const asOf = asOfIndex >= 0 ? new Date(args[asOfIndex + 1]) : null;
 
   if (!['daily', 'weekly', 'monthly', 'yearly'].includes(period)) {
     console.error('用法: node collect.js <daily|weekly|monthly|yearly> [--date YYYY-MM-DD]');
     process.exit(1);
   }
 
-  const window = getTimeWindow(period, refDate);
+  if (asOf && (period !== 'daily' || !Number.isFinite(asOf.getTime()))) {
+    throw new Error('--as-of 需要 ISO 时间戳，仅用于滚动日报');
+  }
+  const window = getTimeWindow(period, refDate, asOf);
   console.error(`📡 采集 ${period} 新闻: ${window.startDate} ~ ${window.endDate}`);
 
   // 日报也需要翻多页（昨天数据可能被今天新数据挤到后面）
@@ -578,14 +586,11 @@ async function main() {
   const pageCount = MAX_PAGES;
   console.error(`📋 遍历 ${CHANNELS.length} 个频道，每频道最多 ${pageCount} 页`);
 
-  let allNews = await collectAllNews(pageCount, window);
+  let allNews = await collectAllNews(pageCount, window, !!asOf);
   console.error(`📥 原始采集 ${allNews.length} 条`);
 
   // 时间筛选
-  allNews = allNews.filter(n => {
-    const t = Number(n.time);
-    return !isNaN(t) && t >= window.start && t <= window.end;
-  });
+  allNews = allNews.filter(n => inWindow(n, window));
   console.error(`⏱  时间筛选后 ${allNews.length} 条`);
 
   if (allNews.length === 0) {
@@ -624,16 +629,14 @@ async function main() {
   // 获取行情数据（仅日报/周报需要，且仅在交易日获取）
   let marketData = null;
   if (period === 'daily' || period === 'weekly') {
-    const targetDate = period === 'daily'
-      ? new Date(window.end * 1000)
-      : new Date(window.end * 1000);
+    const targetDate = new Date(window.end * 1000);
     const dayOfWeek = targetDate.getDay();
     const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-    if (isWeekend) {
+    if (!asOf && isWeekend) {
       console.error('📴 周末（非交易日），跳过行情数据采集');
       marketData = { indices: [], topSectors: [], bottomSectors: [], _isWeekend: true, _date: formatDate(targetDate) };
     } else {
-      marketData = await fetchMarketData();
+      marketData = await fetchMarketData(!!asOf);
     }
   }
 
@@ -658,6 +661,7 @@ async function main() {
 
   const result = {
     period,
+    ...(asOf ? { as_of: asOf.toISOString() } : {}),
     window,
     collected_at: new Date().toISOString(),
     stats,
@@ -665,10 +669,10 @@ async function main() {
     market_data: marketData,
   };
 
-  // 保存到文件（日报用"昨天"日期，月报用上月月份，年报用去年年份）
+  // 日报以采集窗口的结束日期命名。
   let fileKey;
   if (period === 'daily') {
-    fileKey = window.endDate; // 昨天的日期
+    fileKey = window.endDate;
   } else if (period === 'weekly') {
     fileKey = `${window.startDate}_${window.endDate}`;
   } else if (period === 'monthly') {

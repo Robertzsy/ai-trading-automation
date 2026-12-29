@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
-import {createHistoryHandler,historySymbol} from '../lib/market-history.js';
+import {createHistoryHandler,createQuoteHandler,historySymbol} from '../lib/market-history.js';
 
 function dashboard(fetcher=async()=>({ok:true,data:[]})) {
   const client=readFileSync(new URL('../lib/client.js',import.meta.url),'utf8');
@@ -39,15 +39,36 @@ test('month window clamps month-end and anchors to last trading day',()=>{
 
 test('portfolio totals use one account and never substitute cost for missing price',()=>{
   const db=dashboard();
-  const cn=db.dbAccount({cash:200,holdings:[{code:'sh600519',shares:10,costPrice:8,lastPrice:10}]},'cn');
+  const cn=db.dbAccount({cash:200,totalCapital:250,holdings:[{code:'sh600519',shares:10,costPrice:8,lastPrice:5}]},'cn',{'600519':{price:10,prev_close:12}});
   assert.equal(cn.equity,300);
   assert.equal(cn.pnl,20);
+  assert.equal(cn.accountPnl,50);
+  assert.equal(cn.accountReturn,20);
+  assert.equal(cn.holdingReturn,25);
+  assert.ok(cn.holdings[0].dayChange<0);
   assert.equal(cn.holdings[0].code,'600519');
-  const missing=db.dbAccount({cash:200,holdings:[{code:'600519',shares:10,costPrice:8}]},'cn');
+  const missing=db.dbAccount({cash:200,totalCapital:250,holdings:[{code:'600519',shares:10,costPrice:8,lastPrice:10},{code:'600000',shares:2,costPrice:5}]},'cn',{'600000':{price:4}});
   assert.equal(missing.equity,null);
   assert.equal(missing.pnl,null);
+  assert.equal(missing.accountPnl,null);
+  assert.equal(missing.holdings[1].pnl,-2);
+  assert.equal(missing.holdings[1].dayChange,null);
+  const empty=db.dbAccount({cash:230,totalCapital:250,holdings:[]},'cn');
+  assert.equal(empty.accountPnl,-20);
+  assert.equal(empty.pnl,0);
   assert.equal(missing.holdings[0].price,null);
   assert.equal(db.dbAccount({error:'引擎不可用'},'us'),null);
+});
+
+test('dashboard requests only a live quote and shares it while fresh',async()=>{
+  const responses=[],paths=[];
+  const route=createQuoteHandler(async path=>{paths.push(path);return {price:10,prev_close:9};},(_,status,data)=>responses.push([status,data]));
+  const req={method:'GET',url:'/api/investment/quote?market=hk&symbol=700'};
+  await Promise.all([route(req,{}),route(req,{})]);
+  await route(req,{});
+  assert.deepEqual(paths,['/api/market/realtime?symbol=hk00700']);
+  assert.equal(responses.length,3);
+  assert.equal(responses[0][1].price,10);
 });
 
 test('only executed stock trades become chart markers',()=>{

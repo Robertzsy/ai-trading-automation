@@ -1,0 +1,22 @@
+[Unit]
+Description=AI Trading Automation validation data collection
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ai-trading-automation
+Group=ai-trading-automation
+WorkingDirectory=/opt/ai-trading-automation
+StateDirectory=ai-trading-automation
+StateDirectoryMode=0700
+Environment=AI_TRADING_AUTOMATION_DATA_DIR=/var/lib/ai-trading-automation
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/opt/ai-trading-automation/.venv/bin/python -B -m engine.validation
+TimeoutStartSec=20min
+Nice=5
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

@@ -80,7 +80,6 @@ function generateId() {
 // ========================= 日报 =========================
 
 function generateDaily(data) {
-  // 日报面向"昨天"，所以 endDate 就是昨天
   const date = data.window.endDate;
   const d = new Date(date);
   const weekday = macroLanguage==='en'?['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][d.getDay()]:WEEKDAYS[d.getDay()];
@@ -93,8 +92,12 @@ function generateDaily(data) {
 
   let report = '';
 
-  // Header - 显示为"昨日"
-  report += mtr("macro.daily.macro.briefing.previous.day.p0.p1",{p0:(date),p1:(weekday)});
+  if (data.as_of) {
+    const at = date + ' ' + new Date(data.as_of).toLocaleTimeString('en-GB', { timeZone: 'Asia/Shanghai' });
+    report += mtr("macro.rolling.briefing.p0", { p0: at });
+  } else {
+    report += mtr("macro.daily.macro.briefing.previous.day.p0.p1",{p0:(date),p1:(weekday)});
+  }
 
   // 今日概览
   report += mtr("macro.collected.p0.articles.high.p1.medium.p2.low.p3",{p0:(data.stats.total),p1:(data.stats.high),p2:(data.stats.medium),p3:(data.stats.low)});
@@ -139,13 +142,20 @@ function generateDaily(data) {
     report += mtr("macro.the.previous.day.was.a.weekend.mainland.markets.were.closed.these.are.the.latest",{});
   } else if (indices.length > 0) {
     report += mtr("macro.market.data",{});
-    report += mtr("macro.index.close.change",{});
-    report += `|------|------|--------|\n`;
+    report += mtr(data.as_of ? "macro.index.latest.change.time" : "macro.index.close.change",{});
+    report += data.as_of ? '|------|------|--------|------|\n' : '|------|------|--------|\n';
     for (const idx of indices) {
-      const sign = idx.change_pct >= 0 ? '+' : '';
-      report += `| ${idx.name} | ${idx.price} | ${sign}${idx.change_pct}% |\n`;
+      const change = Number(idx.change_pct);
+      const move = idx.change_pct != null && idx.change_pct !== '' && Number.isFinite(change)
+        ? `${change >= 0 ? '+' : ''}${change}%` : '—';
+      const quoteTime = Number(idx.quote_time) > 0 ? formatTime(idx.quote_time) : '—';
+      const previous = idx.carried_forward ? mtr("macro.previous.quote",{}) : '';
+      const time = data.as_of ? ` ${quoteTime}${previous} |` : '';
+      report += `| ${idx.name} | ${idx.price} | ${move} |${time}\n`;
     }
     report += `\n`;
+  } else if (data.as_of) {
+    report += mtr("macro.indices.unavailable",{});
   }
 
   const topSectors = market.topSectors || [];
@@ -347,7 +357,11 @@ function generateYearly(data) {
 
 // ========================= 主流程 =========================
 
-function loadNewsData(period, refDate) {
+function dateKey(date) {
+  return date.toLocaleDateString('en-CA', { timeZone: 'Asia/Shanghai' });
+}
+
+function loadNewsData(period, refDate, asOf) {
   // 周报/月报/年报：从日报 JSON 文件聚合
   // 新浪 Feed API 只保留最近 ~3 天数据，无法回溯历史
   if (period !== 'daily') {
@@ -357,7 +371,7 @@ function loadNewsData(period, refDate) {
   // 日报：读取单日 JSON
   const yesterday = new Date(refDate);
   yesterday.setDate(yesterday.getDate() - 1);
-  const fileKey = yesterday.toISOString().slice(0, 10);
+  const fileKey = asOf ? dateKey(asOf) : yesterday.toISOString().slice(0, 10);
   const file = path.join(NEWS_DIR, `${fileKey}.json`);
   if (!fs.existsSync(file)) {
     console.error(`新闻数据文件不存在: ${file}`);
@@ -467,7 +481,7 @@ function aggregateDailyData(period, refDate) {
   };
 }
 
-function saveReport(period, refDate, content) {
+function saveReport(period, refDate, content, asOf) {
   const dir = path.join(REPORTS_DIR, PERIOD_DIRS[period]);
   let filename;
 
@@ -475,7 +489,7 @@ function saveReport(period, refDate, content) {
     // 日报：用昨天日期命名
     const yesterday = new Date(refDate);
     yesterday.setDate(yesterday.getDate() - 1);
-    filename = yesterday.toISOString().slice(0, 10) + '.md';
+    filename = (asOf ? dateKey(asOf) : yesterday.toISOString().slice(0, 10)) + '.md';
   } else if (period === 'weekly') {
     // 周报：用上周的周号命名
     const thisMonday = new Date(refDate);
@@ -539,6 +553,8 @@ async function main() {
   const period = args[0] || 'daily';
   const dateIdx = args.indexOf('--date');
   const refDate = dateIdx !== -1 ? new Date(args[dateIdx + 1]) : new Date();
+  const asOfIndex = args.indexOf('--as-of');
+  const asOf = asOfIndex >= 0 ? new Date(args[asOfIndex + 1]) : null;
 
   if (!['daily', 'weekly', 'monthly', 'yearly'].includes(period)) {
     console.error('用法: node report.js <daily|weekly|monthly|yearly> [--date YYYY-MM-DD]');
@@ -547,7 +563,10 @@ async function main() {
 
   console.error(`📝 生成 ${period} 报告: ${refDate.toISOString().slice(0, 10)}`);
 
-  const data = loadNewsData(period, refDate);
+  if (asOf && (period !== 'daily' || !Number.isFinite(asOf.getTime()))) {
+    throw new Error('--as-of 需要 ISO 时间戳，仅用于滚动日报');
+  }
+  const data = loadNewsData(period, refDate, asOf);
 
   let report;
   switch (period) {
@@ -562,10 +581,10 @@ async function main() {
   console.log(report);
 
   // 存档
-  saveReport(period, refDate, report);
+  saveReport(period, refDate, report, asOf);
 
   // 更新标记
-  updateMarks(period, refDate);
+  if (!asOf) updateMarks(period, refDate);
 }
 
 main().catch(err => {

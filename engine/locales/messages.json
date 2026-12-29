@@ -508,8 +508,8 @@
     "en": "No"
   },
   "report.citation.validation.failed.stage.rejected": {
-    "zh": "**引用校验失败：该阶段未通过（",
-    "en": "**Citation validation failed: stage rejected ("
+    "zh": "**未通过引用校验的结果（",
+    "en": "**Results that failed citation validation ("
   },
   "report.no.reason.supplied": {
     "zh": "未提供原因",

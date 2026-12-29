@@ -14,6 +14,7 @@ from pathlib import Path
 from engine.dsh_home import seed_dsh_home
 from engine.paths import APP_ROOT
 from engine.research_process import run_headless, stop_process_tree
+from engine.server_mode import ENVIRONMENT_CREDENTIALS_PATCH, is_server_mode
 from engine.subprocess_utils import hidden_subprocess_kwargs
 
 from . import storage
@@ -38,13 +39,17 @@ def _first_existing(*candidates):
 
 
 def resolve_node():
+    if os.name != "nt":
+        return _first_existing(os.getenv("DSH_NODE"), shutil.which("node"))
     installed = Path(os.getenv("LOCALAPPDATA", "")) / "Programs/InvestmentAuto/node/node.exe"
     return _first_existing(os.getenv("DSH_NODE"), APP_ROOT / "build/runtime/node/node.exe", installed, shutil.which("node"))
 
 
 def resolve_dsh(app_dir):
-    installed = Path(os.getenv("LOCALAPPDATA", "")) / "Programs/InvestmentAuto/app"
     relative = "node_modules/@deepseek-ai/dsh/lib/bin.js"
+    if os.name != "nt":
+        return _first_existing(os.getenv("DSH_BIN"), app_dir / relative)
+    installed = Path(os.getenv("LOCALAPPDATA", "")) / "Programs/InvestmentAuto/app"
     return _first_existing(os.getenv("DSH_BIN"), app_dir / relative, installed / relative)
 
 
@@ -104,7 +109,7 @@ class DeskBridge:
 
     def _launch(self):
         self.ensure_ready()
-        source = os.getenv("ATA_DESK_CREDENTIAL_SOURCE", "auto").strip().lower()
+        source = "environment" if is_server_mode() else os.getenv("ATA_DESK_CREDENTIAL_SOURCE", "auto").strip().lower()
         if source not in {"auto", "environment", "dpapi"}:
             raise ValueError("ATA_DESK_CREDENTIAL_SOURCE must be auto, environment or dpapi")
         if source == "environment" and not os.getenv("DEEPSEEK_API_KEY", "").strip():
@@ -130,9 +135,7 @@ class DeskBridge:
         elif source == "environment":
             # With the file credential service mounted, the official model
             # provider consults it instead of the launch environment.
-            overlay = directory / "environment-credentials.yml"
-            overlay.write_text("- id: credentials\n  disabled: true\n", encoding="utf-8")
-            command.extend(["--patch", str(overlay)])
+            command.extend(["--patch", str(self.app_dir / ENVIRONMENT_CREDENTIALS_PATCH)])
         self._process = subprocess.Popen(
             command, env=env, cwd=directory, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, start_new_session=os.name != "nt", **hidden_subprocess_kwargs(),

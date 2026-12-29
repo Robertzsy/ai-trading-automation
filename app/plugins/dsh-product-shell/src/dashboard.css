@@ -124,7 +124,7 @@
 @media(max-width:860px){.ia-db-band{grid-template-columns:1fr;gap:14px}.ia-db-band-stats{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:14px}.ia-db-band-stat{padding:0}.ia-db-band-stat:nth-child(odd){border-left:0}}
 
 /* ── holdings meta · chart code chips · round timeline ────────────────── */
-.ia-db-stock-meta{display:block;margin-top:2px;font-size:11px;line-height:16px;color:var(--ia-text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ia-db-stock-meta{display:block;margin-top:2px;font-size:11px;line-height:16px;color:var(--ia-text-3);overflow-wrap:anywhere}
 .ia-db-chart-chips{display:flex;gap:5px;margin-right:12px}
 .ia-db-chart-chips button{border:1px solid var(--ia-border-subtle);background:var(--ia-surface);color:var(--ia-text-3);border-radius:var(--ia-r-full);padding:3px 10px;font-size:12px;line-height:18px}
 .ia-db-chart-chips button[aria-pressed=true]{background:color-mix(in srgb,var(--ia-viz-1) 10%,var(--ia-surface));border-color:color-mix(in srgb,var(--ia-viz-1) 45%,var(--ia-border-subtle));color:var(--ia-accent-text);font-weight:600}

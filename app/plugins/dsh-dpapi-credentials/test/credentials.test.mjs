@@ -3,8 +3,70 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readdir, rm, rmdir, stat } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { apply } from "../lib/index.js";
+import { apply as applyEnvironment } from "../lib/environment.js";
+
+test("Linux Web exposes only the administered model key through a read-only service", async (t) => {
+  const key = process.env.DEEPSEEK_API_KEY;
+  const browserFile = process.env.ATA_WEB_BROWSER_SESSION_FILE;
+  t.after(() => {
+    if (key === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = key;
+    if (browserFile === undefined) delete process.env.ATA_WEB_BROWSER_SESSION_FILE;
+    else process.env.ATA_WEB_BROWSER_SESSION_FILE = browserFile;
+  });
+  process.env.DEEPSEEK_API_KEY = "fixture-model-key";
+  delete process.env.ATA_WEB_BROWSER_SESSION_FILE;
+  let service;
+  applyEnvironment({ provide(name, value) {
+    assert.equal(name, "credentials");
+    service = value;
+  } });
+  assert.equal((await service.resolve("DEEPSEEK_API_KEY")).value, "fixture-model-key");
+  assert.deepEqual(await service.describe("DEEPSEEK_API_KEY"), {
+    configured: true, source: "env", writable: false,
+  });
+  assert.equal(await service.resolve("ATA_ACCESS_TOKEN"), undefined);
+  assert.deepEqual(await service.listRecords(), []);
+  await assert.rejects(service.set("DEEPSEEK_API_KEY", "replacement"), /server administrator/);
+  await assert.rejects(service.modifyRecord("owner/key", () => ({})), /server administrator/);
+  const browser = "client-connection/browser-session";
+  const record = { kind: "grant", payload: { secret: "ephemeral" } };
+  assert.deepEqual(await service.modifyRecord(browser, () => record), record);
+  assert.deepEqual(await service.modifyRecord(browser, () => undefined), record);
+});
+
+test("Linux Web retains one private browser signer across provider restarts", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "ata-web-session-"));
+  const previous = process.env.ATA_WEB_BROWSER_SESSION_FILE;
+  const file = join(directory, "browser-session.json");
+  process.env.ATA_WEB_BROWSER_SESSION_FILE = file;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.ATA_WEB_BROWSER_SESSION_FILE;
+    else process.env.ATA_WEB_BROWSER_SESSION_FILE = previous;
+    await rm(file, { force: true });
+    await rmdir(directory);
+  });
+
+  const key = "client-connection/browser-session";
+  const providers = [fakeCtx(), fakeCtx()];
+  providers.forEach((ctx) => applyEnvironment(ctx));
+  const signers = await Promise.all(providers.map((ctx, i) =>
+    ctx.service.modifyRecord(key, (current) =>
+      current === undefined ? { kind: "grant", payload: { version: 1, secret: `fixture-${i}` } } : undefined)
+  ));
+  assert.deepEqual(signers[0], signers[1]);
+  const restarted = fakeCtx();
+  applyEnvironment(restarted);
+  assert.deepEqual(await restarted.service.modifyRecord(key, () => undefined), signers[0]);
+  assert.deepEqual(await restarted.service.listRecords(), []);
+  assert.deepEqual(await readdir(directory), ["browser-session.json"]);
+  if (process.platform !== "win32") assert.equal((await stat(file)).mode & 0o777, 0o600);
+});
 
 function startMockEngine() {
   const store = new Map();

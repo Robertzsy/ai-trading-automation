@@ -9,11 +9,12 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Sequence
 
 from engine import analysis_events
 from engine.atomic_write import write_text_atomic
@@ -162,7 +163,9 @@ def _write(path: Path, payload: Mapping[str, Any]) -> None:
     )
 
 
-def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False) -> Dict[str, Any]:
+def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False,
+                    scheduled_slot: bool = False, automatic_retry: bool = False,
+                    close_trial: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Create a run, or return its durable state when the id already exists.
 
     A workflow posting ``/api/analysis/runs/start`` may not silently reopen a
@@ -178,6 +181,13 @@ def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False) -
     with _lock:
         path = _path(cycle_id)
         existing = _read(path)
+        if existing is None and path.exists():
+            raise ValueError("Unreadable analysis run, refusing to overwrite it")
+        if automatic_retry and (not retry_failed or not existing or not existing.get("scheduled_slot")
+                                or existing.get("status") != "failed"
+                                or existing.get("automatic_retry") or existing.get("decisions")
+                                or existing.get("decision_fingerprint")):
+            raise ValueError("Scheduled recovery requires a failed, undecided first attempt")
         if existing is not None:
             if payload.get("output_language") is not None and payload["output_language"] != existing.get("output_language", "zh"):
                 raise ValueError("output_language cannot change when resuming an existing cycle_id")
@@ -187,6 +197,15 @@ def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False) -
                 # Analysis finished; only the submission step may advance it.
                 return copy.deepcopy(existing)
             if existing.get("status") == "failed" and retry_failed:
+                if automatic_retry:
+                    # Commit the one-shot claim with failed -> running, before spawning.
+                    existing["automatic_retry"] = {
+                        "started_at": _now(), "first_error": str(existing.get("error") or "")[:500],
+                        "saved_stages": list(existing.get("checkpoints", {})),
+                    }
+                    analysis_events.append_log(existing, message=(
+                        "Automatic retry (2/2). Resuming saved stages." if existing.get("output_language") == "en"
+                        else "首次未形成决策，自动补跑（2/2），复用已保存的阶段。"))
                 existing["status"] = "running"
                 existing["current_stage"] = "resuming"
                 existing.pop("error", None)
@@ -196,6 +215,9 @@ def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False) -
                 existing["updated_at"] = _now()
                 _write(path, existing)
             if existing.get("status") == "running":
+                if existing.get("automatic_retry") and not retry_failed and existing.get("symbols") and (
+                        "symbols" in payload and payload["symbols"] != existing["symbols"]):
+                    raise ValueError("Cannot replace the original securities during a retry")
                 existing = _restore_checkpoints(existing)
                 if not existing.get("symbols") and payload.get("symbols"):
                     symbols = list(dict.fromkeys(str(code).strip() for code in payload["symbols"] if str(code).strip()))
@@ -209,6 +231,9 @@ def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False) -
                 # once; replayed starts must not change an established plan.
                 if not existing.get("expected_agents") and expected_agents:
                     existing["expected_agents"] = expected_agents
+                    if existing.get("scheduled_slot") and isinstance(payload.get("holding_symbols"), list):
+                        existing["holding_symbols"] = list(dict.fromkeys(
+                            str(code).strip() for code in payload["holding_symbols"] if str(code).strip()))
                     _write(path, existing)
             return copy.deepcopy(existing)
         symbols = []
@@ -230,6 +255,7 @@ def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False) -
         now = _now()
         run = {
             "version": RUN_VERSION,
+            **({"scheduled_slot": True} if scheduled_slot else {}),
             "output_language": language,
             "prompt_template_version": TEMPLATE_VERSION,
             "cycle_id": cycle_id,
@@ -265,6 +291,50 @@ def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False) -
             "updated_at": now,
             "completed_at": None,
         }
+        study = (market == "us" and not scheduled_slot and not run["submit"]
+                 and run["label"] == "role-study" and os.environ.get("ATA_RESEARCH_STUDY") == "roles-v2")
+        if run["label"] == "role-study" and not study:
+            raise ValueError("对照研究仅允许在已启用的独立测试环境中手动运行")
+        if study:
+            run["research_study"] = "roles-v2"
+        if close_trial is not None:
+            from engine.research_trial import ARMS
+            if (market != "us" or not scheduled_slot or run["submit"] or run["label"] != "close"
+                    or close_trial.get("arm") not in ARMS):
+                raise ValueError("Only a non-submitting US close can join the trial")
+            run["research_study"] = close_trial["arm"]
+            run["close_trial"] = dict(close_trial)
+        if (scheduled_slot or study) and market == "us":
+            from engine.config import cfg
+            from engine.investment.mandate import get_mandate, round_policy
+            selected = get_mandate()
+            run["research_policy"] = round_policy(market, cfg, selected)
+            run["research_policy"]["role_template"] = run.get("research_study", "consensus-watch-v1")
+            if run.get("research_study") == "roles-v2":
+                # Freeze the protocol at admission. Existing checkpoints keep their original schema.
+                # Opt in on admission only. Do not reinterpret v3 ballots after a restart.
+                opportunity = (os.environ.get("ATA_OPPORTUNITY_STUDY") == "1"
+                               and cfg.trading.get("mode") == "paper" and not run["submit"])
+                run["research_policy"]["plan_version"] = "opportunity-v4" if opportunity else "plans-v3"
+                if opportunity:
+                    # Separate evidence-neutral scoring from prior study results.
+                    run["research_policy"]["plan_revision"] = 4
+                    us = cfg.market_config("us")
+                    run["research_policy"]["limits"]["max_position_count"] = us.get("risk", {}).get("max_position_count")
+                    costs = us.get("trading", {})
+                    if (costs.get("slippage") != .001 or costs.get("commission_rate", 0)
+                            or costs.get("stamp_tax", 0) or costs.get("price_decimals",2) != 2
+                            or costs.get("lot_size",1) != 1):
+                        raise ValueError("Opportunity trial requires the frozen US paper cost model")
+                if opportunity and close_trial:
+                    from engine.research_paths import due_rechecks
+                    run["research_policy"]["rechecks"] = due_rechecks(runtime_dir(), datetime.now(timezone.utc))
+                if close_trial:
+                    # Split the existing treatment slots without scheduling more work.
+                    from datetime import date
+                    weekday = date.fromisoformat(close_trial["day"]).weekday()
+                    run["research_policy"]["plan_examples"] = bool((weekday // 2 + close_trial["week"] // 2 + 1) % 2)
+            run["round_mandate"] = selected
         _write(path, run)
         return copy.deepcopy(run)
 
@@ -350,6 +420,12 @@ def update(payload: Mapping[str, Any]) -> Dict[str, Any]:
                 **({"research_thinking": "fast-news-technical-v1"} if payload.get("research_thinking") == "fast-news-technical-v1" else {}),
             }
             _end_stage(stage_state, "completed", now, payload.get("result"))
+            if run.get("research_study"):
+                # The study finishes without ever passing through a submittable state.
+                run["status"] = run["current_stage"] = "completed"
+                run["completed_at"] = now
+                run["execution"] = {"status": "study_only", "fills": []}
+                run.pop("decision_fingerprint", None)
         elif event == "agent_start":
             run["started_agents"] = int(run.get("started_agents", 0)) + 1
         elif event == "agent_end":
@@ -505,6 +581,22 @@ def is_cancelled(cycle_id: str) -> bool:
     return bool(run) and run.get("status") == "cancelled"
 
 
+def record_quote_block(cycle_id: str, missing_symbols: Sequence[str]) -> None:
+    """Record a pre-broker quote failure without invalidating the saved decisions."""
+    with _lock:
+        path = _path(cycle_id)
+        run = _read(path)
+        if run is None or run.get("status") != "ready_for_execution":
+            return
+        run["execution"] = {
+            "status": "blocked",
+            "reason_code": "MISSING_EXECUTION_QUOTES",
+            "missing_symbols": list(missing_symbols),
+            "fills": [],
+        }
+        _write(path, run)
+
+
 def set_report_meta(cycle_id: str, descriptor: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     """Attach the per-round report descriptor to a run (idempotent).
 
@@ -550,6 +642,10 @@ def finish(payload: Mapping[str, Any], *, failed: bool = False) -> Dict[str, Any
             # the v2 structured descriptor lives in ``report_meta``.
             for key in ("decisions", "execution", "report", "audit_file"):
                 if key in payload:
+                    # The broker represents WATCH as HOLD and drops the trigger,
+                    # rationale and exit review. Keep the fingerprinted research.
+                    if key == "decisions" and run.get("decision_fingerprint") and run.get("decisions"):
+                        continue
                     run[key] = payload[key]
         warnings = payload.get("warnings")
         if isinstance(warnings, list):
@@ -572,7 +668,8 @@ def finish(payload: Mapping[str, Any], *, failed: bool = False) -> Dict[str, Any
         try:
             from engine import feedback
 
-            feedback.write_round_feedback(run)
+            if not run.get("research_study"):
+                feedback.write_round_feedback(run)
         except Exception:  # noqa: BLE001 - feedback is auxiliary
             logger.exception("round feedback write failed for %s", cycle_id)
         return copy.deepcopy(run)
@@ -584,7 +681,14 @@ def get(cycle_id: str) -> Optional[Dict[str, Any]]:
         return copy.deepcopy(payload) if payload is not None else None
 
 
-def list_runs(*, market: str = "", limit: int = 20) -> list[Dict[str, Any]]:
+def _summary_row(run):
+    fields = ("cycle_id", "market", "label", "symbols", "status", "current_stage", "output_language",
+              "started_at", "updated_at", "completed_at", "submit", "symbols_source", "expected_agents", "scheduled_slot", "research_study",
+              "started_agents", "completed_agents", "failed_agents", "evidence_count", "error", "automatic_retry")
+    return {key: run[key] for key in fields if key in run}
+
+
+def list_runs(*, market: str = "", limit: int = 20, summary: bool = False) -> list[Dict[str, Any]]:
     normalized_market = _market(market) if market else ""
     limit = max(1, min(100, int(limit)))
     with _lock:
@@ -593,7 +697,11 @@ def list_runs(*, market: str = "", limit: int = 20) -> list[Dict[str, Any]]:
             payload = _read(path)
             if payload is None or (normalized_market and payload.get("market") != normalized_market):
                 continue
-            rows.append(payload)
+            rows.append(_summary_row(payload) if summary else payload)
+            # Do not retain every full historical report for a three-round memory query.
+            if len(rows) > 2 * limit:
+                rows.sort(key=lambda row: str(row.get("updated_at") or ""), reverse=True)
+                del rows[limit:]
         rows.sort(key=lambda row: str(row.get("updated_at") or ""), reverse=True)
         return copy.deepcopy(rows[:limit])
 

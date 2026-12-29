@@ -37,6 +37,10 @@ export function installRepairProtocol(ctx, registerTool) {
     if (!MUTATIONS.has(exec.name)) return;
     if (process.env.ATA_AUTONOMOUS_ROUND === "1") return; // Separate background coordinator guard applies.
     if (exec.agent && !isRoot(exec.agent)) return; // Fixed research children retain their tools.
+    // The analysis desk is an agent-native surface: its Lead must be able to
+    // fork research workers and start agent-team debates. Files, shell and the
+    // recursive workflow stay blocked.
+    if (process.env.ATA_DESK === "1" && isRoot(exec.agent) && ["subagent", "subagent_fork", "subagent_spawn", "subagent_send"].includes(exec.name)) return;
     const grant = active(exec.agent);
     if (!grant || grant.status !== "approved" || Date.now() > grant.expires) return message("repair.read.the.error.and.source.then.call.investment.repair.plan.with.the.full.plan.do");
     if (!["edit", "write", ...SHELL].includes(exec.name)) return message("repair.repairs.may.execute.only.the.approved.file.changes.and.commands.in.this.conversa");
@@ -70,6 +74,8 @@ export function installRepairProtocol(ctx, registerTool) {
     else if (call.validation && call.revision === grant.revision) { grant.checks.add(call.command); grant.validationHashes.set(call.command,hashes(grant)); }
     record(grant);
   });
+
+  if (process.env.ATA_SERVER_MODE === "1") return;
 
   registerTool(ctx, "investment_repair_plan", message("repair.present.a.diagnosed.product.repair.plan.and.wait.for.user.approval.approval.cove"), {
     title:{type:"string",required:true}, problem:{type:"string",required:true}, cause:{type:"string",required:true}, changes:{type:"string",required:true},

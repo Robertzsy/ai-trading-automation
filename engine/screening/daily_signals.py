@@ -14,8 +14,8 @@ from engine.paths import runtime_dir
 
 DAILY_CANDIDATE_LIMIT = 10
 RESEARCH_LIMIT = 8
-SELECTION_VERSION = 2
-SELECTION_STRATEGY = "hybrid-h-v1"
+SELECTION_VERSION = 3
+SELECTION_STRATEGY = "quality-v3"
 _POSITIVE = ("获批", "中标", "增持", "上调评级", "超预期增长", "扭亏", "订单增长", "政策支持", "扩产", "record earnings", "raises guidance", "contract win")
 _NEGATIVE = ("下调", "减持", "亏损", "违约", "立案", "处罚", "禁令", "业绩下滑", "裁员", "不及预期", "盈利预警", "未获批", "cuts guidance", "profit warning", "sanctions")
 
@@ -29,14 +29,23 @@ def _matches(term: str, text: str) -> bool:
 
 
 def load_daily(now: datetime, root: Path | None = None) -> dict:
+    from engine.macro import latest_refresh
+
     root = root or runtime_dir() / "macro" / "news"
-    for path in sorted(root.glob("????-??-??.json"), reverse=True):
-        if path.stem > now.date().isoformat():
-            continue
+    recent = latest_refresh(now, data_root=root.parent)
+    today = now.date().isoformat()
+    candidates = sorted((path for path in root.glob("????-??-??.json") if path.stem <= today), reverse=True)
+    latest_dated = candidates[0].stem if candidates else ""
+    if recent:
+        candidates.insert(0, recent)
+    for path in candidates:
         try:
             raw = path.read_bytes()
             payload = json.loads(raw)
-            date = datetime.strptime(path.stem, "%Y-%m-%d").date()
+            date = (datetime.fromtimestamp(payload["window"]["end"], tz=now.tzinfo).date()
+                    if path == recent else datetime.strptime(path.stem, "%Y-%m-%d").date())
+            if path == recent and date.isoformat() < latest_dated:
+                continue
             age = sum((date + timedelta(days=i)).weekday() < 5 for i in range(1, (now.date() - date).days + 1))
             freshness = (1.0, 1.0, .65, .35)[min(age, 3)] if age <= 3 else 0
             events, seen = [], set()
@@ -76,9 +85,9 @@ def load_daily(now: datetime, root: Path | None = None) -> dict:
                     "importance": row.get("importance", "medium"), "freshness": freshness,
                     "source_url": row.get("url") or next(iter(row.get("source_urls", [])), ""),
                 })
-            return {"date": path.stem, "hash": hashlib.sha256(raw).hexdigest(), "events": events,
+            return {"date": date.isoformat(), "hash": hashlib.sha256(raw).hexdigest(), "events": events,
                     "status": "available" if freshness else "background", "candidate_limit": DAILY_CANDIDATE_LIMIT}
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
             continue
     return {"date": None, "hash": None, "events": [], "status": "unavailable", "candidate_limit": DAILY_CANDIDATE_LIMIT}
 
@@ -150,19 +159,55 @@ def price_correlations(snapshots: Mapping[str, Any], symbols: Sequence[str]) -> 
 
 
 def rank_and_select(scored: Sequence[dict], daily: Mapping[str, Any], market: str, *, limit: int = 8,
-                    snapshots: Mapping[str, Any] | None = None) -> tuple[list[dict], list[dict]]:
+                    history: Mapping[str, dict] | None = None, held: Sequence[str] = (),
+                    snapshots: Mapping[str, Any] | None = None, minimum_score: float | None = None, study=None) -> tuple[list[dict], list[dict]]:
     ranked = []
     for row in scored:
-        base = .55 * row.get("potential", 0) + .45 * row.get("score", 0)
+        base = row.get("quality_score", .55 * row.get("potential", 0) + .45 * row.get("score", 0))
         signal = signals_for(row, daily, market)
         ranked.append(dict(row, **signal, quant_score=round(base, 2), selection_score=round(base + signal["daily_adjustment"], 2)))
     base_order = {row["symbol"]: i + 1 for i, row in enumerate(sorted(ranked, key=lambda x: (-x["quant_score"], x["symbol"])))}
     ranked.sort(key=lambda row: (-row["selection_score"], row["symbol"]))
     for i, row in enumerate(ranked):
         row.update(rank=i + 1, quant_rank=base_order[row["symbol"]], rank_change=base_order[row["symbol"]] - i - 1)
+    return select_ranked(ranked, snapshots or {}, limit, minimum_score, history, held, study)
+
+
+def issuer(symbol):
+    for group in (("GOOG","GOOGL"), ("BRK.A","BRK.B"), ("FOX","FOXA"), ("NWS","NWSA")):
+        if symbol in group:
+            return group[0]
+    return symbol
+
+
+def select_ranked(ranked, snapshots, limit, minimum_score, history=None, held=(), study=None):
     candidates = ranked[:20]
-    correlations = price_correlations(snapshots or {}, [row["symbol"] for row in candidates])
-    remaining, selected = list(candidates), []
+    if history is not None:
+        from engine.screening.rotation import rotation
+
+        # Check the full scored pool for triggered plans before limiting the
+        # correlation matrix. The original ranks remain visible in the audit.
+        for row in ranked:
+            rotation(row, history.get(row["symbol"], {}))
+            if study is not None:
+                queue, priorities = study
+                row["study_bonus"] = priorities.get(row["symbol"], 0)
+                if row["symbol"] in queue and row["same_day_count"] < 2:
+                    row.update(recheck_reason="watch_crossed", repeat_penalty=0)
+                    if row.get("excluded_reason") == "same_session_repeat":
+                        row.pop("excluded_reason")
+            if row.get("issuer") and any(issuer(s) == row["issuer"] for s in held):
+                row["excluded_reason"] = "held_issuer"
+            if row["symbol"] in held:
+                row["excluded_reason"] = "holding_review"
+        def priority(row):
+            return (row["recheck_reason"] in ("watch_crossed","exit_recovered"),
+                    row["selection_score"] + row.get("study_bonus", 0) - row["repeat_penalty"], -row["rank"])
+        eligible = sorted((row for row in ranked if not row.get("excluded_reason")), key=priority, reverse=True)
+        candidates = eligible[:20] + [row for row in ranked if row.get("excluded_reason")]
+    remaining = [row for row in candidates if not row.get("excluded_reason")]
+    correlations = price_correlations(snapshots, [row["symbol"] for row in remaining])
+    selected = []
     while remaining and len(selected) < min(RESEARCH_LIMIT, max(1, limit)):
         for row in remaining:
             industry = row.get("industry") or row.get("sector")
@@ -174,9 +219,18 @@ def rank_and_select(scored: Sequence[dict], daily: Mapping[str, Any], market: st
             row["max_selected_correlation"] = round(rho, 4)
             row["diversity_penalty"] = max(min(12, penalty), row["correlation_penalty"])
             row["research_score"] = round(row["selection_score"] - row["diversity_penalty"], 2)
-        best = max(remaining, key=lambda row: (row["research_score"], -row["rank"]))
+        best = max(remaining, key=lambda row: (row.get("recheck_reason") in ("watch_crossed","exit_recovered"),
+                                              row["research_score"] + row.get("study_bonus", 0) - row.get("repeat_penalty", 0), -row["rank"]))
+        if minimum_score is not None and (best["research_score"] < minimum_score or best["quant_score"] < minimum_score):
+            best["excluded_reason"] = "below_quality_floor"
+            remaining.remove(best)
+            continue
         if len(selected) >= 4 and best["research_score"] < selected[3]["research_score"] - 10:
             break
+        if best.get("issuer") and any(r.get("issuer")==best["issuer"] for r in selected):
+            best["excluded_reason"] = "duplicate_issuer"
+            remaining.remove(best)
+            continue
         selected.append(best)
         remaining.remove(best)
     selected_codes = {row["symbol"] for row in selected}

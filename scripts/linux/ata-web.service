@@ -1,0 +1,29 @@
+[Unit]
+Description=AI Trading Automation Web
+Wants=ata-engine.service
+After=ata-engine.service
+
+[Service]
+Type=exec
+User=ai-trading-automation
+Group=ai-trading-automation
+WorkingDirectory=/opt/ai-trading-automation
+StateDirectory=ai-trading-automation
+StateDirectoryMode=0700
+RuntimeDirectory=ai-trading-automation-web
+RuntimeDirectoryMode=0700
+EnvironmentFile=-/etc/ai-trading-automation/server.conf
+LoadCredential=ata:/etc/ai-trading-automation/credentials
+ExecStart=/opt/ai-trading-automation/.venv/bin/python -B -m engine.linux_service web
+TimeoutStopSec=30
+KillMode=mixed
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

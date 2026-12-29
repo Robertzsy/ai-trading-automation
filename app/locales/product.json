@@ -239,6 +239,30 @@
     "zh": "持仓浮动盈亏",
     "en": "Unrealized P&L"
   },
+  "ui.account.total.pnl": {
+    "zh": "账户累计盈亏",
+    "en": "Total account P&L"
+  },
+  "ui.quote.day.change": {
+    "zh": "当日涨跌幅",
+    "en": "Day change"
+  },
+  "ui.position.value": {
+    "zh": "持仓市值",
+    "en": "Position value"
+  },
+  "ui.quote.as.of": {
+    "zh": "行情时间",
+    "en": "Quote as of"
+  },
+  "ui.quotes.loading": {
+    "zh": "正在获取持仓报价…",
+    "en": "Fetching position quotes…"
+  },
+  "ui.quotes.missing": {
+    "zh": "{count} 只持仓暂无报价，账户估值待更新。",
+    "en": "Quotes unavailable for {count} holdings. Account valuation pending."
+  },
   "ui.calculated.from.recorded.account.prices": {
     "zh": "按账户记录价格计算",
     "en": "Calculated from recorded account prices"
@@ -682,6 +706,14 @@
   "ui.awaiting.approval": {
     "zh": "等待批准",
     "en": "Awaiting approval"
+  },
+  "ui.analysis.execution.blocked": {
+    "zh": "模拟执行受阻",
+    "en": "Paper execution blocked"
+  },
+  "ui.analysis.execution.missing.quotes": {
+    "zh": "研究已完成。以下标的缺少执行时的实时报价，本轮未成交（{symbols}）。",
+    "en": "Research is complete. No orders were filled because live execution quotes were unavailable for {symbols}."
   },
   "ui.completed": {
     "zh": "已完成",
@@ -1814,6 +1846,14 @@
   "ui.configured": {
     "zh": "已配置",
     "en": "Configured"
+  },
+  "server.credentials.managed": {
+    "zh": "凭据由服务器管理员配置。",
+    "en": "Credentials are managed by the server administrator."
+  },
+  "server.credentials.missing": {
+    "zh": "未配置",
+    "en": "Not configured"
   },
   "ui.save.notification.settings": {
     "zh": "保存通知设置",

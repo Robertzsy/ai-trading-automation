@@ -65,6 +65,25 @@ def test_health_endpoint(api):
     assert payload["service"] == "ai-trading-automation-engine"
 
 
+def test_linux_server_requires_token_and_blocks_desktop_credential_routes(api, monkeypatch):
+    monkeypatch.setenv("ATA_SERVER_MODE", "1")
+    monkeypatch.delenv("IA_ACCESS_TOKEN", raising=False)
+    with pytest.raises(urllib.error.HTTPError) as missing:
+        _get(api, "/api/health")
+    assert missing.value.code == 403
+    monkeypatch.setenv("ATA_ACCESS_TOKEN", "fixture-token")
+    headers = {"X-ATA-Token": "fixture-token", "Content-Type": "application/json"}
+    with urllib.request.urlopen(urllib.request.Request(api + "/api/health", headers=headers), timeout=5) as response:
+        assert json.load(response)["ok"]
+    for path, body in [("/api/credentials/resolve?ref=DEEPSEEK_API_KEY", None),
+                       ("/api/credentials/set", b'{"ref":"DEEPSEEK_API_KEY","value":"fake"}')]:
+        request = urllib.request.Request(api + path, headers=headers, data=body)
+        with pytest.raises(urllib.error.HTTPError) as blocked:
+            urllib.request.urlopen(request, timeout=5)
+        assert blocked.value.code == 403
+        assert "administrator" in json.load(blocked.value)["error"]
+
+
 def test_locale_api_persists_host_preference_and_rejects_invalid_values(api, monkeypatch, tmp_path):
     from engine import config_api
     monkeypatch.setenv("DSH_HOME", str(tmp_path / "home"))
@@ -150,6 +169,30 @@ def test_rejected_bounded_body_is_drained_for_a_readable_error(api):
     # than aborting the socket while a Windows client is uploading the body.
     code, result = _post(api, "/api/analysis/runs/start", {"padding": "x" * 1_070_000})
     assert code == 400 and result["error"] == "invalid JSON body"
+
+
+def test_unindexed_scheduled_report_is_readable_by_cycle_id(api, monkeypatch, tmp_path):
+    from engine import analysis_reports, analysis_runs
+
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    report_file = report_dir / "20261203-us-0130.md"
+    report_file.write_text("# Saved final decisions\n", encoding="utf-8")
+    monkeypatch.setattr(analysis_reports, "_reports_dir", lambda: report_dir)
+    cycle_id = "20261203T0130-us-0130"
+    run = {
+        "cycle_id": cycle_id, "market": "us", "label": "0130",
+        "status": "ready_for_execution", "started_at": "2026-12-02T17:30:00+00:00",
+    }
+    monkeypatch.setattr(analysis_runs, "get", lambda key: run if key == cycle_id else None)
+
+    payload = _get(api, "/api/reports/content?cycle_id=" + cycle_id)
+    assert payload["file"] == report_file.name
+    assert payload["content"] == "# Saved final decisions\n"
+
+    with pytest.raises(urllib.error.HTTPError) as error:
+        _get(api, "/api/reports/content?cycle_id=20261203T0131-us-0130")
+    assert error.value.code == 404
 
 
 def test_status_endpoint_reports_engine_state(api):

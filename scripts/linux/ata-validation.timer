@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily AI Trading Automation validation data collection
+
+[Timer]
+OnCalendar=*-*-* 14:30:00 Asia/Shanghai
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -46,6 +46,31 @@ def test_apply_allows_whitelisted_paths(isolated_config):
     assert cfg.schedule.get("intraday_rounds", {}).get("cn") == ["09:30", "10:30"]
 
 
+def test_server_mode_selection_repairs_the_scheduler_gate(isolated_config, monkeypatch):
+    import yaml
+
+    from engine.config import cfg
+
+    monkeypatch.setenv("ATA_SERVER_MODE", "1")
+    settings = yaml.safe_load(isolated_config.read_text(encoding="utf-8"))
+    settings["schedule"]["auto_rounds_enabled"] = False
+    settings["autonomous"].update(operation_mode="automatic", auto_execute=False)
+    isolated_config.write_text(yaml.safe_dump(settings), encoding="utf-8")
+    cfg.reload()
+
+    updated = config_api.apply_config_changes({"autonomous.operation_mode": "automatic"})
+    assert updated == ["autonomous.operation_mode", "schedule.auto_rounds_enabled"]
+    assert cfg.schedule["auto_rounds_enabled"] is True
+    assert cfg.autonomous["enabled"] is True
+    assert cfg.autonomous["auto_execute"] is False
+
+    config_api.apply_config_changes({"autonomous.operation_mode": "manual"})
+    assert cfg.autonomous["operation_mode"] == "manual"
+    assert cfg.schedule["auto_rounds_enabled"] is False
+    config_api.apply_config_changes({"schedule.macro_daily_time": "09:00"})
+    assert cfg.schedule["auto_rounds_enabled"] is False
+
+
 def test_apply_refuses_forbidden_boundaries(isolated_config):
     with pytest.raises(ValueError, match="禁止修改"):
         config_api.apply_config_changes({"trading.mode": "live"})

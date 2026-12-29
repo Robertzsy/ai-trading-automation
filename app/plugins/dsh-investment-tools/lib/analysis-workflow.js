@@ -1,8 +1,15 @@
+import { accountFacts, ballotTask, factTasks, observationFacts, positionFacts, priceScenarios, quoteFacts } from "./independent-review.js";
+import { PLAN_VERSION, marketFacts, planSchemas, planScripts, researchPacket, planInstructions, blindInput, riskLimits, decidePlans } from "./plan-review.js";
+import { OPPORTUNITY_VERSION, opportunitySchemas, opportunityPacket, opportunityInstructions, checkedPlans, reviewOpportunities, prefilter, studyAccount } from "./opportunity-review.js";
+import { boundedScript, roleLimit, stageSample, researchSerial } from "./stock-serial.js";
+import { ROLE_TASKS, STUDY, studyInstructions, studyBallotInstructions, studySchemas, studyBallotIssues } from "./role-study.js";
+import { entryContext, entryReview, decisionDiagnostics, holdingContext, reviewHoldings } from "./round-review.js";
 import {message,setInvocationLanguage} from "./copy.js";
 /** Fixed, DSH-native multi-role investment analysis workflow. */
 
 import { assertObjectJsonSchema } from "@deepseek-ai/dsh-tools";
 import { collectResearchPackets, cacheWorkflowScripts } from "./analysis-cache.js";
+import { evidenceInstructions } from "./research-roles.js";
 import { installAnalysisMeter } from "./analysis-meter.js";
 import { ResearchGateway, installResearchPolicy, evidenceIndex } from "./research-policy.js";
 import { analysisSummary, uniformScript, validateStage } from "./research-contract.js";
@@ -40,10 +47,13 @@ const decisionSchema = {
     downside_stop: { type: "number" },
     probability_up_20d: { type: "number" },
     probability_up_60d: { type: "number" },
+    watch_direction: {type:"string",enum:["above","below"]},
+    invalidation: {type:"string"},
     watch_trigger: { type: "number" },
     watch_expiry_days: { type: "number" },
-    forced_deployment: { type: "boolean" },
+    max_buy_price: { type: "number" },
     advisory_only: { type: "boolean" },
+    buy_veto: { type: "boolean" },
     reason: { type: "string" },
     evidence_ids: { type: "array", items: { type: "string" } },
   },
@@ -154,16 +164,10 @@ const rows = await pipeline(args.symbols, async (_previous, symbol) => {
       + "检索分三段，总次数不超过 20 次。第一段（最多 5 次，每类合并中英文关键词只查一次）：①业绩/公告：最近财报日期、下一次业绩日期、指引变化；②重大事件：近三个月回购/配售/监管/诉讼/召回/管理层变动；③经营数据：出货/交付/订单/产能/价格及行业同比；④卖方预期：至少两家机构的评级/目标价变动及日期；⑤资金与交易：南向净买卖、沽空比率、成交/量比异常。第二段（最多 10 次）：只针对第一段未确认的日期、数字或主源逐项定向补查，每次查询前先写明要补的缺口，优先港交所/公司公告/官方数据，同一事实最多两个来源。第三段（最多 5 次）：剩余不确定或反证自由检索；仍缺失的内容在 data_quality 明确写“未核实”。停止条件：五类问题各有至少一条可溯源证据，或达到 20 次；禁止为同一事实重复搜索。检索到 15 次时必须先评估缺口并停止扩展；达到 20 次必须立即停止检索并提交结构化结果，继续检索视为违反检索预算。"
       + JSON.stringify(args.memory).slice(0,3000);
     const options = {label:symbol + ":" + role,phase:"基础研究",schema};
-    // One transient subagent failure (e.g. a brief credential/network error)
-    // must not discard a whole symbol: retry the role once before giving up.
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const result = await agent(prompt, options);
-      if (result) return result;
-      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 2000));
-    }
-    return null;
+    try { return await agent(prompt, options); }
+    catch { return null; }
   }));
-  return {symbol, analyses};
+  return {symbol, analyses: analyses.filter(Boolean)};
 });
 return rows.filter(Boolean);
 `;
@@ -179,15 +183,15 @@ const rows = await pipeline(args.research, async (_previous, item) => {
   for (let round = 1; round <= args.rounds; round += 1) {
     const prior = JSON.stringify(sides).slice(0,8000);
     const pair = await parallel([
-      () => agent("你是多头研究员。第 " + round + " 轮针对 " + item.symbol + " 提出最强多头论证并回应既有观点；只能引用已有 evidence id。基础材料：" + source + " 既有辩论：" + prior,{label:item.symbol+":bull-r"+round,phase:"研究辩论与个股决策",schema:debateSchema}),
-      () => agent("你是空头研究员。第 " + round + " 轮针对 " + item.symbol + " 提出最强空头论证并回应既有观点；只能引用已有 evidence id，指出数据缺口。基础材料：" + source + " 既有辩论：" + prior,{label:item.symbol+":bear-r"+round,phase:"研究辩论与个股决策",schema:debateSchema})
+      () => agent("你是多头研究员。第 " + round + " 轮针对 " + item.symbol + " 提出最强多头论证并回应既有观点；只能引用已有 evidence id，指出本方的数据缺口。基础材料：" + source + " 既有辩论：" + prior,{label:item.symbol+":bull-r"+round,phase:"研究辩论与个股决策",schema:debateSchema}),
+      () => agent("你是空头研究员。第 " + round + " 轮针对 " + item.symbol + " 提出最强空头论证并回应既有观点；只能引用已有 evidence id，指出本方的数据缺口。基础材料：" + source + " 既有辩论：" + prior,{label:item.symbol+":bear-r"+round,phase:"研究辩论与个股决策",schema:debateSchema})
     ]);
     if (pair.length !== 2 || pair.some(row => !row)) throw new Error("多空意见不完整：" + item.symbol);
     sides.push(...pair);
   }
   const manager = await agent("你是研究经理。裁决 " + item.symbol + " 的多空辩论，检查证据是否真的支持结论，不得新增事实。基础研究与辩论：" + JSON.stringify({item,sides}).slice(0,22000),{label:item.symbol+":research-manager",phase:"研究辩论与个股决策",schema:managerSchema});
   if (!manager) return null;
-  const trader = await agent("你是个股交易员。根据研究经理裁决和当前授权书给出 BUY/SELL/HOLD 建议。target_weight 是组合目标权重 0-1；证据不足必须 HOLD。材料：" + JSON.stringify({manager,mandate:args.mandate,holding:args.holdings[item.symbol]||null}).slice(0,16000),{label:item.symbol+":trader",phase:"研究辩论与个股决策",schema:traderSchema});
+  const trader = await agent("你是个股交易员。只研究 " + item.symbol + "。根据研究经理裁决和当前授权书给出 BUY/SELL/HOLD/WATCH 建议。买入须提供本股证据 ID、max_buy_price、upside_target 和 downside_stop；不设最低仓位。target_weight 是组合目标权重 0-1。缺关键证据或必要条件未满足不得买入，空仓用 WATCH，持仓单独复核。说明具体缺口，普通不确定性须评估影响。材料：" + JSON.stringify({entry:args.entries?.[item.symbol],manager,research:item.analyses,mandate:args.mandate,holding:args.holdings[item.symbol]||null}).slice(0,16000),{label:item.symbol+":trader",phase:"研究辩论与个股决策",schema:traderSchema});
   return trader ? {symbol:item.symbol,sides,manager,trader} : null;
 });
 return rows.filter(Boolean);
@@ -196,7 +200,7 @@ return rows.filter(Boolean);
 const PORTFOLIO_SCRIPT = `
 const schema = ${JSON.stringify(WORKFLOW_AGENT_SCHEMAS.portfolio)};
 phase("组合草案");
-const draft = await agent("你是组合构建经理。把逐只交易建议合并为相互一致的组合草案，遵守授权书的仓位、现金和换手边界；不能引用材料中不存在的 evidence id。现有账户、授权书、建议：" + JSON.stringify({portfolio:args.portfolio,mandate:args.mandate,recommendations:args.recommendations}).slice(0,30000),{label:"portfolio-draft",phase:"组合草案",schema});
+const draft = await agent("你是组合构建经理。把逐只交易建议合并为相互一致的组合草案，遵守授权书的仓位、现金和换手边界；不能引用材料中不存在的 evidence id。现有账户、授权书、建议：" + JSON.stringify({holding_review:args.holdingReview,portfolio:args.portfolio,mandate:args.mandate,recommendations:args.recommendations}).slice(0,30000),{label:"portfolio-draft",phase:"组合草案",schema});
 return draft;
 `;
 
@@ -204,7 +208,7 @@ const RISK_SCRIPT = `
 const viewSchema = ${JSON.stringify(WORKFLOW_AGENT_SCHEMAS.riskView)};
 const managerSchema = ${JSON.stringify(WORKFLOW_AGENT_SCHEMAS.riskManager)};
 phase("风险辩论");
-const material = JSON.stringify({draft:args.draft,portfolio:args.portfolio,mandate:args.mandate}).slice(0,30000);
+const material = JSON.stringify({holding_review:args.holdingReview,draft:args.draft,portfolio:args.portfolio,mandate:args.mandate}).slice(0,30000);
 const views = [];
 for (let round = 1; round <= args.rounds; round += 1) {
   const prior = JSON.stringify(views).slice(0,8000);
@@ -223,7 +227,7 @@ return {views,manager};
 const FINAL_SCRIPT = `
 const schema = ${JSON.stringify(WORKFLOW_AGENT_SCHEMAS.finalDecision)};
 phase("最终决策");
-const result = await agent("你是最终投资组合经理。根据研究链路、组合草案和风险经理裁决给出最终清单。不得越过授权书，不得新增事实或 evidence id；不确定就 HOLD。材料：" + JSON.stringify({risk:args.risk,recommendations:args.recommendations,mandate:args.mandate}).slice(0,34000),{label:"portfolio-manager",phase:"最终决策",schema});
+const result = await agent("你是最终投资组合经理。根据研究链路、组合草案和风险经理裁决给出最终清单。不得越过授权书，不得新增事实或 evidence id。依证据比较参与、等待与放弃。缺少关键依据、必要条件未达或风险未批准时不得买入，空仓用 WATCH。持仓独立复核。材料：" + JSON.stringify({holding_review:args.holdingReview,risk:args.risk,draft_votes:args.draftVotes,recommendations:args.recommendations,mandate:args.mandate}).slice(0,34000),{label:"portfolio-manager",phase:"最终决策",schema});
 return result;
 `;
 
@@ -325,18 +329,27 @@ function evidenceCount(value) {
 }
 
 function validBaseResearch(rows, minimumAnalysts, minimumCitations, requireCitations, expectedSymbols = []) {
-  const good = [];
-  const failed = [];
-  for (const row of Array.isArray(rows) ? rows : []) {
-    const analyses = (Array.isArray(row?.analyses) ? row.analyses : []).filter((item) => {
-      if (!item || typeof item.summary !== "string") return false;
-      return !requireCitations || (Array.isArray(item.evidence) && item.evidence.length >= minimumCitations);
-    });
-    if (analyses.length >= minimumAnalysts) good.push({ symbol: String(row.symbol), analyses });
-    else failed.push(String(row?.symbol ?? ""));
-  }
-  for (const symbol of expectedSymbols) if (!good.some(row => row.symbol === symbol)) failed.push(symbol);
-  return { good, failed: uniqueSymbols(failed) };
+  const roles = Object.keys(ROLE_INSTRUCTIONS);
+  const results = new Map((Array.isArray(rows) ? rows : []).map(row => [row?.symbol, row?.analyses]));
+  const symbols = expectedSymbols.length ? expectedSymbols : uniqueSymbols([...results.keys()]);
+  const coverage = symbols.map(symbol => {
+    const byRole = new Map();
+    const analyses = results.get(symbol);
+    for (const result of Array.isArray(analyses) ? analyses : []) {
+      if (result?.symbol !== symbol || !roles.includes(result.role) || byRole.has(result.role)) continue;
+      if (typeof result.summary !== "string" || !result.summary.trim()) continue;
+      if (requireCitations && (!Array.isArray(result.evidence) || result.evidence.length < minimumCitations)) continue;
+      byRole.set(result.role, result);
+    }
+    const missing_roles = roles.filter(role => !byRole.has(role));
+    return { symbol, missing_roles, confidence_multiplier: byRole.size ? 0.5 ** missing_roles.length : 0,
+      analyses: [...byRole.values()] };
+  });
+  return {
+    coverage,
+    good: coverage.filter(row => row.analyses.length >= minimumAnalysts),
+    failed: coverage.filter(row => row.analyses.length < minimumAnalysts).map(row => row.symbol),
+  };
 }
 
 function pctValue(value, fallback) {
@@ -345,70 +358,122 @@ function pctValue(value, fallback) {
   return number > 1 ? number / 100 : number;
 }
 
-/** Cash-deployment guard: high cash + positive-EV candidates must not end in 0% invested. */
-function enforceCashDeployment(decisions, recommendations, portfolio, mandate) {
-  const minCash = pctValue(mandate?.min_cash_reserve_pct, 0.25);
-  const maxPosition = pctValue(mandate?.max_position_pct, 0.12);
-  const minConfidence = pctValue(mandate?.min_confidence, 0.60);
-  const cash = Number(portfolio?.cash ?? portfolio?.cash_balance ?? 0);
-  const total = Number(portfolio?.totalCapital ?? portfolio?.total_capital ?? portfolio?.total_assets ?? portfolio?.equity ?? portfolio?.total_value ?? 0);
-  const cashPct = total > 0 ? cash / total : 1;
-  if (cashPct <= minCash + 0.05) return decisions;
-  const positive = (Array.isArray(recommendations) ? recommendations : []).filter(item => (
-    Number(item?.expected_return_20d) > 0 || Number(item?.expected_return_60d) > 0
-  ));
-  if (!positive.length) return decisions;
-  const targetInvested = Math.max(0, 1 - minCash);
-  const perName = Math.min(maxPosition, targetInvested / positive.length);
-  const bySymbol = new Map(decisions.map(item => [item.symbol, item]));
-  const ranked = [...positive].sort((a, b) => Math.max(Number(b.expected_return_20d)||0, Number(b.expected_return_60d)||0) - Math.max(Number(a.expected_return_20d)||0, Number(a.expected_return_60d)||0));
-  const desired = Math.min(targetInvested, positive.length * perName);
-  let invested = decisions.reduce((sum, item) => sum + (item.action === "BUY" ? Number(item.target_weight) || 0 : 0), 0);
-  let changed = false;
-  for (const recommendation of ranked) {
-    if (invested >= desired - 0.005) break;
-    const symbol = String(recommendation?.symbol ?? "").toUpperCase();
-    const decision = bySymbol.get(symbol);
-    if (!decision) continue;
-    const remaining = Math.max(0, desired - invested);
-    const weight = Math.min(perName, remaining);
-    if (weight <= 0) break;
-    if (decision.action !== "BUY" || Number(decision.target_weight) < weight) {
-      const before = decision.action === "BUY" ? Number(decision.target_weight) || 0 : 0;
-      decision.action = "BUY";
-      decision.target_weight = Math.max(before, weight);
-      decision.forced_deployment = true;
-      if (Number(decision.confidence) < minConfidence) decision.advisory_only = true;
-      decision.reason = message("workflow.cash.deployment.rule.cash") + (cashPct * 100).toFixed(1) + message("workflow.exceeds.target.ceiling") + ((1 - targetInvested) * 100).toFixed(1) + message("workflow.and.this.security.has.positive.ev.allocate.the.mandate.s.standard.position.this.") + String(decision.reason || "");
-      invested += Math.max(0, decision.target_weight - before);
-      changed = true;
-    }
-  }
-  // Hard deployment floor: when cash is high, the book may not stay all-cash just
-  // because every candidate is in WATCH/HOLD. Promote the highest-confidence
-  // candidates until at least 25% is deployed (still bounded by max_position).
-  const floor = Math.min(0.25, targetInvested);
-  if (invested < floor - 0.005) {
-    const fallback = decisions
-      .filter(item => item.action !== "SELL")
-      .sort((a, b) => (Number(b.confidence)||0) - (Number(a.confidence)||0));
-    for (const decision of fallback) {
-      if (invested >= floor - 0.005) break;
-      const weight = Math.min(maxPosition, floor - invested);
-      if (weight <= 0) break;
-      if (decision.action !== "BUY" || Number(decision.target_weight) < weight) {
-        const before = decision.action === "BUY" ? Number(decision.target_weight) || 0 : 0;
-        decision.action = "BUY";
-        decision.target_weight = Math.max(before, weight);
-        decision.forced_deployment = true;
-        if (Number(decision.confidence) < minConfidence) decision.advisory_only = true;
-        decision.reason = message("workflow.cash.deployment.rule.cash") + (cashPct * 100).toFixed(1) + message("workflow.exceeds.the.target.ceiling.the.portfolio.should.not.remain.entirely.in.cash.appl") + String(decision.reason || "");
-        invested += Math.max(0, decision.target_weight - before);
-        changed = true;
+// A split vote can open a smaller position only under a known mandate.
+// Sizing is applied once, after voting, to a target weight (never an increment).
+function probePolicy(mandate) {
+  if (!["conservative","neutral","aggressive"].includes(mandate?.profile)) return null;
+  const { three_vote_size_pct: share, max_position_pct: position, max_order_value_pct: order } = mandate;
+  if (![share, position, order].every(n => Number.isFinite(n) && n > 0 && n <= 100) || share >= 100) return null;
+  return { share, cap:Math.min(position, order) / 100 };
+}
+
+function voteInstructions(mandate) {
+  const probe = probePolicy(mandate);
+  return "对研究标的独立投票。BUY 填写正常目标权重和本股证据，程序统一计算仓位，请勿提前折算。" +
+    (probe ? "四票买入按正常仓位，三票买入且风险经理同意时按受限预算的" + probe.share +
+      "%试探。WATCH 或 HOLD 须填写 buy_veto。仅倾向观望且无硬性障碍填 false，缺关键数据、有待触发条件或明确反对买入填 true。任何否决都阻止买入。" :
+      "买入需要四票一致。") + "持仓专项复核仍只允许 HOLD 或 SELL。";
+}
+
+export function reviewDecisions(final, research, recommendations, draft, risk, mandate, english = false, study = false) {
+  const threshold = pctValue(mandate?.min_confidence, .60);
+  const probe = probePolicy(mandate);
+  const layers = [recommendations, draft?.decisions, risk?.manager?.decisions, final];
+  return research.map(({symbol, analyses}) => {
+    const chain = layers.map(rows => Array.isArray(rows) ? rows.filter(row => row?.symbol === symbol) : []);
+    const rows = chain.map(group => group.length === 1 ? group[0] : null);
+    const [trader, portfolio, manager, finalVote] = rows;
+    const buys = rows.filter(row => row?.action === "BUY");
+    const votes = buys.length;
+    const consensus = {profile:mandate?.profile ?? null, votes,
+      actions:{trader:trader?.action, draft:portfolio?.action, risk:manager?.action, final:finalVote?.action}};
+    const evidence = new Set(analyses.flatMap(row => (row.evidence ?? []).filter(f => f?.claim && f?.source && f?.id).map(f => f.id)));
+    const issues = [];
+    if (analyses.length !== 4) issues.push("missing_coverage");
+    if (chain.some(group => group.length !== 1)) issues.push("missing_or_duplicate_vote");
+    if (!votes) issues.push("no_buy_votes");
+    if (manager?.action !== "BUY") issues.push("risk_not_approved");
+    if (votes < 3 || (votes === 3 && !probe)) issues.push("insufficient_votes");
+    if (rows.some(r => r?.watch_trigger != null || r?.watch_expiry_days != null || r?.watch_direction != null ||
+        r?.entry_status === "pending" || r?.prerequisite?.trim() ||
+        (r?.action === "BUY" && r?.entry_status && r.entry_status !== "support"))) issues.push("pending_condition");
+    if (rows.some(r => r?.buy_veto || r?.entry_status === "veto" || r?.action === "SELL")) issues.push("veto");
+    if (rows.some(r => r?.advisory_only || r?.forced_deployment)) issues.push("non_executable");
+    if (buys.some(r => !(r.confidence >= threshold && r.confidence <= 1))) issues.push("low_confidence");
+    if (buys.some(r => !(r.target_weight > 0 && r.target_weight <= 1))) issues.push("invalid_weight");
+    const studyIssues = study ? rows.flatMap(row => studyBallotIssues(row,evidence)) : [];
+    issues.push(...studyIssues);
+    consensus.blockers = [...new Set(issues)];
+    consensus.first_blocker = consensus.blockers[0] ?? null;
+    const watch = (reason, code = "invalid_ballot") => {
+      if (!consensus.blockers.includes(code)) consensus.blockers.push(code);
+      consensus.first_blocker ??= code;
+      return {symbol, action:"WATCH", target_weight:0, confidence:0,
+      evidence_ids:[], buy_consensus:consensus, reason: (english ? "Review withheld action. " : "复核后观望。") + reason};
+    };
+    const last = normalizedDecisions(chain[3], [symbol], [])[0];
+    if (!finalVote || !last) return watch(english ? "Missing or duplicate final decision." : "最终决策缺失或重复。");
+    // Never convert a sell or an unclassified/conditional observation into a purchase.
+    const soft = row => ["WATCH","HOLD"].includes(row?.action) && row.buy_veto === false &&
+      Number.isFinite(row.confidence) && row.confidence >= 0 && row.confidence <= 1 &&
+      Number.isFinite(row.target_weight) && row.target_weight >= 0 && row.target_weight <= 1 &&
+      row.watch_trigger == null && row.watch_expiry_days == null;
+    const trial = votes === 3 && probe && manager?.action === "BUY" && rows.every(row => row?.action === "BUY" || soft(row));
+    if (last.action !== "BUY" && !trial) {
+      if (!consensus.blockers.length) {
+        consensus.first_blocker = "invalid_ballot";
+        consensus.blockers.push("invalid_ballot");
       }
+      return {...last, buy_consensus:consensus};
     }
-  }
-  return changed ? decisions.map(item => ({...item, target_weight: Math.max(0, Math.min(1, Number(item.target_weight)||0))})) : decisions;
+    if (studyIssues.length) return watch(english ? "Study ballot failed review." : "对照意见缺少条件、证据或完整价格计划。", studyIssues[0]);
+    if (issues.includes("pending_condition")) return watch(english ? "Waiting for confirmation." : "必要条件尚未确认。","pending_condition");
+    if (issues.includes("veto")) return watch(english ? "Explicit veto." : "存在否决意见。","veto");
+    if (manager?.action !== "BUY") return watch(english ? "Risk manager did not approve this entry." : "风险经理未批准买入。","risk_not_approved");
+    if (!trial && votes !== 4) {
+      return watch(english ? "Insufficient votes, a veto or a pending condition." : "买入票数不足、存在否决或条件尚未满足。");
+    }
+    if (rows.some(row => row.buy_veto || row.advisory_only || row.forced_deployment) ||
+        buys.some(row => !(Number.isFinite(row.confidence) && row.confidence >= threshold && row.confidence <= 1 &&
+          Number.isFinite(row.target_weight) && row.target_weight > 0 && row.target_weight <= 1))) {
+      return watch(english ? "Veto, advisory only, invalid weight or low confidence." : "有否决、仅供参考、仓位无效或买入置信度不足。");
+    }
+    // If the final manager abstains, anchor the plan to the risk manager's vote.
+    const plan = last.action === "BUY" ? last : normalizedDecisions([manager], [symbol], [])[0];
+    if (analyses.length !== 4 || buys.some(row => !row.evidence_ids?.length || row.evidence_ids.some(id => !evidence.has(id)))) {
+      return watch(english ? "Unverified evidence for this symbol." : "缺少可追溯到本股四项研究的证据。","unverified_evidence");
+    }
+    // An explicit price plan belongs to a single hypothesis, never synthesize one across votes.
+    if (buys.some(row => ["max_buy_price","downside_stop","upside_target"].some(key =>
+        !Number.isFinite(row[key]) || row[key] <= 0))) {
+      return watch(english ? "Incomplete entry or exit plan." : "买入方未给出完整的入场或退出计划。");
+    }
+    const ceiling = Math.min(...rows.map(row => row.max_buy_price).filter(v => v != null));
+    const {downside_stop:stop, upside_target:target, plan_id} = buys[0];
+    if (buys.some(row => row.downside_stop !== stop || row.upside_target !== target || row.plan_id !== plan_id)) {
+      return watch(english ? "Different hypotheses cannot share votes." : "目标、失效位或方案编号不同，不能合票。","plan_mismatch");
+    }
+    // Unknown forecasts are omitted. Older reserve ballots used an unqualified zero for missing data.
+    if (rows.some(row => row.expected_return_20d != null &&
+        !(row.expected_return_20d === 0 && row.entry_status === "reserve" && soft(row) && !row.return_basis) &&
+        !(Number.isFinite(row.expected_return_20d) && row.expected_return_20d > 0))) {
+      return watch(english ? "Non-positive or invalid forecast." : "预期收益非正或无效。","nonpositive_forecast");
+    }
+    if (![ceiling, stop, target].every(Number.isFinite) || !(stop > 0 && stop < ceiling && target - ceiling >= 1.5 * (ceiling - stop))) {
+      return watch(english ? "Invalid entry, exit or risk/reward." : "入场上限、止损、目标或风险收益不满足条件。","invalid_reward_risk");
+    }
+    const normal = Math.min(...buys.map(row => row.target_weight));
+    const budget = trial ? Math.min(normal, probe.cap) : normal;
+    const share = trial ? probe.share : 100;
+    const weight = trial ? budget * share / 100 : budget;
+    if (!(weight > 0)) return watch(english ? "No approved size." : "没有有效的获批仓位。");
+    const label = trial ? (english ? "3/4 BUY, probe at " + share + "% of capped size. " : "3/4 票买入，按受限预算的 " + share + "% 试探。")
+      : (english ? "4/4 BUY, normal sizing. " : "4/4 票买入，正常仓位。");
+    return {...plan, ...(plan_id ? {plan_id} : {}), max_buy_price:ceiling, downside_stop:stop, upside_target:target,
+      confidence:Math.min(...buys.map(row => row.confidence)), target_weight:weight,
+      buy_consensus:{...consensus, blockers:[], first_blocker:null, normal_weight:normal, budget_weight:budget, size_pct:share},
+      reason:(label + plan.reason).slice(0, 1000)};
+  });
 }
 
 function normalizedDecisions(raw, allowedSymbols, forcedHolds) {
@@ -435,8 +500,11 @@ function normalizedDecisions(raw, allowedSymbols, forcedHolds) {
       ...(Number.isFinite(Number(item?.downside_stop)) ? { downside_stop: Number(item.downside_stop) } : {}),
       ...(Number.isFinite(Number(item?.probability_up_20d)) ? { probability_up_20d: Number(item.probability_up_20d) } : {}),
       ...(Number.isFinite(Number(item?.probability_up_60d)) ? { probability_up_60d: Number(item.probability_up_60d) } : {}),
+      ...(watch && Number.isFinite(item?.max_buy_price) && item.max_buy_price > 0 ? {max_buy_price:item.max_buy_price} : {}),
       ...(Number.isFinite(Number(item?.watch_trigger)) ? { watch_trigger: Number(item.watch_trigger) } : {}),
       ...(Number.isFinite(Number(item?.watch_expiry_days)) ? { watch_expiry_days: Number(item.watch_expiry_days) } : {}),
+      ...Object.fromEntries(["watch_direction","invalidation","prerequisite","optional_review_price","buy_veto","entry_status","plan_id"]
+        .filter(key => item[key] != null).map(key => [key, item[key]])),
       ...(item?.forced_deployment === true ? { forced_deployment: true } : {}),
       ...(item?.advisory_only === true ? { advisory_only: true } : {}),
       reason: forced.has(symbol) ? message("research.incomplete") : String(item?.reason ?? "") .slice(0, 1000),
@@ -483,44 +551,29 @@ function stageLabels(stage, args) {
   return ["portfolio-manager"];
 }
 
-function requireCompleteStage(stage, value, args) {
+function completeDebateRow(row, rounds) {
+  return Boolean(row?.symbol && row.manager && row.trader && Array.isArray(row.sides) &&
+    row.sides.length === 2 * rounds && row.sides.every(Boolean));
+}
+
+function requireCompleteStage(stage, value, args, failure, partial = false) {
+  if (failure) throw new Error(failure);
   let complete = true;
   if (stage === "research_debate") {
     const symbols = new Set((args.research ?? []).map(row => row.symbol));
-    complete = Array.isArray(value) && value.length === symbols.size && value.every(row =>
-      symbols.delete(row?.symbol) && row.manager && row.trader && Array.isArray(row.sides) &&
-      row.sides.length === 2 * args.rounds && row.sides.every(Boolean));
+    complete = Array.isArray(value) && (value.length === symbols.size || (partial && value.length > 0)) &&
+      value.every(row => completeDebateRow(row, args.rounds) && symbols.delete(row.symbol));
   } else if (stage === "portfolio_draft" || stage === "final_decision") {
     complete = value && Array.isArray(value.decisions);
   } else if (stage === "risk_review") {
     complete = Array.isArray(value?.views) && value.views.length === 3 * args.rounds &&
       value.views.every(Boolean) && value.manager && Array.isArray(value.manager.decisions);
   }
-  if (!complete) throw new Error(message("workflow.required.stage.roles.returned.incomplete.results") + stage);
+  if (!complete) throw new Error(failure ?? (message("workflow.required.stage.roles.returned.incomplete.results") + stage));
 }
 
-async function executeStage(ctx, client, exec, activeRuns, cycleId, stage, script, args, maxAgents, policyRun, briefRun, thinking) {
-  checkCancellation(await saveRunState(client, "/api/analysis/runs/update", {cycle_id:cycleId,stage,event:"stage_start"}));
-  // The SDK returns null for refusal, truncation or missing structured output.
-  // Only base research has an explicit partial-success policy. Required debate
-  // and manager roles must stop their stage instead of silently filtering null.
-  if (stage !== "base_research") script = `
-const requiredAgent = async (prompt, options) => {
-  const result = await agent(prompt, options);
-  if (result == null) throw new Error((args.output_language === "en" ? "Required role did not return complete structured output: " : "必要角色未返回完整结构化结果：") + options.label);
-  return result;
-};
-` + script.replace(/\bagent\(/g, "requiredAgent(");
-  // Every child gets the same frozen language after its role instructions.
-  // Codes, numbers, evidence IDs and original quotations remain source facts.
-  // Phase identities are stable machine codes; translated display names belong
-  // to the product UI. Historical Chinese phases remain readable by the engine.
-  const phaseCodes = {"基础研究":"base_research","研究辩论与个股决策":"research_debate","组合草案":"portfolio_draft","风险辩论":"risk_review","最终决策":"final_decision"};
-  for (const [title, code] of Object.entries(phaseCodes)) script = script.replaceAll(JSON.stringify(title), JSON.stringify(code));
-  script = script.replace(/\bagent\(/g, "languageAgent(");
-  script = `
-const languageAgent = (prompt, options) => agent(prompt + "\\n\\nOUTPUT LANGUAGE CONTRACT: " + (args.output_language === "en" ? "Write all generated prose fields (summary, claim, thesis, rebuttal, rationale, assessment, reason, risks, data_quality and explanations) in English. Use the same research, evidence and risk constraints. English prose budget: at most 700 words per base role (other role budgets remain unchanged)." : "使用简体中文填写所有新生成的自然语言字段。") + " Preserve JSON keys, tickers, actions, currencies, numerical values, evidence IDs, tool names and verbatim source quotes exactly. Never translate source titles or fabricate company names. This output-language rule takes precedence over prose-language examples in the role instructions.", options);
-` + script;
+async function runStageAgents(ctx, client, exec, activeRuns, cycleId, stage, script, args, maxAgents, policyRun, thinking, balanceError) {
+  exec.signal?.throwIfAborted();
   const controller = new AbortController();
   const signal = exec.signal ? AbortSignal.any([exec.signal, controller.signal]) : controller.signal;
   const scope = policyRun?.policy.begin(exec.agent, policyRun.gateway, stage, stageLabels(stage, args), signal,
@@ -543,6 +596,8 @@ const languageAgent = (prompt, options) => agent(prompt + "\\n\\nOUTPUT LANGUAGE
   // Stop both pending and running child agents through DSH's abort fanout.
   let polling = false;
   const timer = setInterval(async () => {
+    const failure = balanceError();
+    if (failure) { controller.abort(new Error(failure)); return; }
     if (polling) return;
     polling = true;
     try {
@@ -554,38 +609,7 @@ const languageAgent = (prompt, options) => agent(prompt + "\\n\\nOUTPUT LANGUAGE
   try {
     const settled = await run.result;
     signal.throwIfAborted();
-    if (settled.stopReason !== "completed") throw new Error(settled.error ?? ("workflow stage " + stage + " " + settled.stopReason));
-    let value = settled.value;
-    if (briefRun) {
-      if (value?.format !== BRIEF_FORMAT || value.stage !== stage || !Array.isArray(value.briefs)) throw new Error(message("workflow.brief.stage.contract.mismatch"));
-      briefRun.bundle.stages[stage] = value.briefs;
-      briefRun.bundle.errors ??= {};
-      briefRun.bundle.errors[stage] = value.errors ?? [];
-      value = value.data;
-      if (stage === "base_research") {
-        const facts = new Map();
-        for (const row of value ?? []) for (const analysis of row.analyses ?? []) for (const fact of analysis.evidence ?? []) {
-          const previous = facts.get(fact.id);
-          if (previous && JSON.stringify(previous) !== JSON.stringify(fact)) throw new Error(message("workflow.conflicting.evidence.id.in.briefs") + fact.id);
-          facts.set(fact.id, fact);
-        }
-        briefRun.bundle.facts = [...facts.values()];
-      }
-      // The report/resume depends on these full arguments. Unlike auxiliary
-      // archives, a missing brief archive must stop this experimental path.
-      if (briefRun.bundle.errors[stage].length) throw new Error(message("workflow.brief.binding.failed") + briefRun.bundle.errors[stage].map(row => row.label + " " + row.error).join("；"));
-    }
-    // Archive the raw value immediately. Later stages and durable checkpoints
-    // retain the compact form, but failure/resume cannot discard this evidence.
-    requireCompleteStage(stage, value, args);
-    policyRun?.validate(stage, value, args);
-    if (policyRun) policyRun.gateway.stageResults[stage] = structuredClone(value);
-    const result = compact(value);
-    checkCancellation(await saveCheckpoint(client, {cycle_id:cycleId,stage,result,archives:{[stage]:value,...(briefRun ? {research_briefs:briefRun.bundle} : {})},agents_started:settled.agentsStarted,evidence_count:evidenceCount(result),
-      ...(briefRun ? { research_format: BRIEF_FORMAT } : {}),
-      ...(thinking ? { research_thinking: THINKING_POLICY } : {}),
-      ...(policyRun ? { evidence_registry: policyRun.registry(), tool_policy: policyRun.gateway.summary() } : {})}));
-    return briefRun ? value : result;
+    return settled;
   } finally {
     clearInterval(timer);
     activeRuns.delete(String(run.id));
@@ -597,6 +621,134 @@ const languageAgent = (prompt, options) => agent(prompt + "\\n\\nOUTPUT LANGUAGE
   }
 }
 
+async function executeStage(ctx, client, exec, activeRuns, cycleId, stage, script, args, maxAgents, policyRun, briefRun, thinking, meter, beforeCheckpoint, capture) {
+  checkCancellation(await saveRunState(client, "/api/analysis/runs/update", {cycle_id:cycleId,stage,event:"stage_start"}));
+  // The SDK returns null for refusal, truncation or missing structured output.
+  if (stage !== "base_research") script = `
+const requiredAgent = async (prompt, options) => {
+  const result = await agent(prompt, options);
+  if (result == null) throw new Error((args.output_language === "en" ? "Required role did not return complete structured output: " : "必要角色未返回完整结构化结果：") + options.label);
+  return result;
+};
+` + script.replace(/\bagent\(/g, "requiredAgent(");
+  // The frozen output language never changes identifiers or source quotations.
+  const phaseCodes = {"基础研究":"base_research","研究辩论与个股决策":"research_debate","组合草案":"portfolio_draft","风险辩论":"risk_review","最终决策":"final_decision"};
+  for (const [title, code] of Object.entries(phaseCodes)) script = script.replaceAll(JSON.stringify(title), JSON.stringify(code));
+  script = script.replace(/\bagent\(/g, "languageAgent(");
+  script = `
+const roleInstruction = label => {
+  const role = label.split(":").pop().replace(/-r[0-9]+$/, "");
+  const task = args.roleStudy?.[role];
+  if (args.roleStudy && !task && !args.allowUnmappedRole) throw new Error("Unknown research role: " + role);
+  return [task, args.evidenceInstructions?.[role]].filter(Boolean).map(t=>"\\n"+t).join("");
+};
+const languageAgent = (prompt, options) => agent(prompt + roleInstruction(options.label) + (args.voteInstructions && (options.label.endsWith(":trader") || ["portfolio-draft","risk-manager","portfolio-manager"].includes(options.label)) ? "\\n" + args.voteInstructions : "") + (args.holdingReview ? "\\n" + args.holdingReview.instructions : "") + "\\n\\nOUTPUT LANGUAGE CONTRACT: " + (args.output_language === "en" ? "Write all generated prose fields (summary, claim, thesis, rebuttal, rationale, assessment, reason, risks, data_quality and explanations) in English. Use the same research, evidence and risk constraints. English prose budget: at most 700 words per base role (other role budgets remain unchanged)." : "使用简体中文填写所有新生成的自然语言字段。") + " Preserve JSON keys, tickers, actions, currencies, numerical values, evidence IDs, tool names and verbatim source quotes exactly. Never translate source titles or fabricate company names. This output-language rule takes precedence over prose-language examples in the role instructions.", options);
+` + script;
+
+  if (process.env.ATA_SERVER_MODE === "1") {
+    args.roleLimit = roleLimit();
+    script = boundedScript(script);
+    stageSample(stage,args.symbols?.length ?? args.research?.length ?? args.recommendations?.length ?? 0,args.roleLimit);
+  }
+  const balanceError = () => meter.hasInsufficientBalance?.(cycleId, stage)
+    ? args.output_language === "en"
+      ? "The model API balance is insufficient. Completed stages are saved and can be resumed when the balance is available."
+      : "模型 API 余额不足。已保存完成的阶段，余额恢复后可以续跑。"
+    : undefined;
+  const execute = async (inputs, agentLimit) => {
+    if (balanceError()) throw new Error(balanceError());
+    const result = await runStageAgents(ctx, client, exec, activeRuns, cycleId, stage, script, inputs, agentLimit, policyRun, thinking, balanceError);
+    if (balanceError()) throw new Error(balanceError());
+    if (capture && result.stopReason !== "completed" && /Required role did not return|必要角色未返回/.test(String(result.error?.message ?? result.error))) {
+      return {...result,value:[]};
+    }
+    if (result.stopReason !== "completed") throw new Error(balanceError() ?? result.error ?? ("workflow stage " + stage + " " + result.stopReason));
+    return result;
+  };
+
+  const partial = !briefRun && !policyRun?.strict;
+  const key = stage === "base_research" ? "symbols" : stage === "research_debate" ? "research" : null;
+  // Bound peak parallelism on the small cloud instance. Portfolio and risk
+  // stages still receive a single combined universe.
+  const batchSize = 1;
+  const batched = key && partial && process.env.ATA_SERVER_MODE === "1" && args[key].length > batchSize;
+  const settled = batched ? {value:[], agentsStarted:0} : await execute(args, maxAgents);
+  if (batched) {
+    for (let i = 0; i < args[key].length; i += batchSize) {
+      const batch = args[key].slice(i, i + batchSize);
+      const inputs = {...args, [key]:batch};
+      if (inputs.packets) inputs.packets = Object.fromEntries(batch.map(symbol => [symbol, args.packets[symbol]]));
+      const result = await execute(inputs, Math.ceil(maxAgents * batch.length / args[key].length));
+      if (!Array.isArray(result.value)) throw new Error("Invalid research batch: " + stage);
+      settled.value.push(...result.value);
+      settled.agentsStarted += result.agentsStarted ?? 0;
+    }
+  }
+  let agentsStarted = settled.agentsStarted;
+  let value = settled.value;
+  if (stage === "research_debate" && partial && Array.isArray(value)) {
+    value = value.filter(row => completeDebateRow(row, args.rounds) && row.trader.symbol === row.symbol);
+  }
+  // A failed parallel mapper produces a missing row. Repair only that stock
+  // once, and reuse all the other complete debates from this attempt.
+  if (stage === "research_debate" && !briefRun && !balanceError() && Array.isArray(value) &&
+      value.length > 0 && value.length === args.research.length - 1 && value.every(row => completeDebateRow(row, args.rounds))) {
+    const completed = new Map(value.map(row => [row.symbol, row]));
+    const missing = args.research.filter(item => !completed.has(item.symbol));
+    if (missing.length === 1) {
+      checkCancellation(await client.get("/api/analysis/run?cycle_id=" + encodeURIComponent(cycleId)));
+      const note = args.output_language === "en" ? "Retrying the incomplete debate for " : "补跑辩论结果缺失的标的 ";
+      await client.post("/api/analysis/runs/events", {
+        cycle_id: cycleId, stage, event: "log", message: note + missing[0].symbol,
+      }).catch(() => {});
+      const retryArgs = { ...args, research: missing };
+      const retry = await execute(retryArgs, 2 * args.rounds + 2);
+      if (!partial || (retry.value?.length && completeDebateRow(retry.value[0], args.rounds))) {
+        requireCompleteStage(stage, retry.value, retryArgs, balanceError());
+        completed.set(missing[0].symbol, retry.value[0]);
+        value = args.research.map(item => completed.get(item.symbol));
+      }
+      agentsStarted = (agentsStarted ?? 0) + (retry.agentsStarted ?? 0);
+    }
+  }
+  if (briefRun) {
+    if (value?.format !== BRIEF_FORMAT || value.stage !== stage || !Array.isArray(value.briefs)) throw new Error(message("workflow.brief.stage.contract.mismatch"));
+    briefRun.bundle.stages[stage] = value.briefs;
+    briefRun.bundle.errors ??= {};
+    briefRun.bundle.errors[stage] = value.errors ?? [];
+    value = value.data;
+    if (stage === "base_research") {
+      const facts = new Map();
+      for (const row of value ?? []) for (const analysis of row.analyses ?? []) for (const fact of analysis.evidence ?? []) {
+        const previous = facts.get(fact.id);
+        if (previous && JSON.stringify(previous) !== JSON.stringify(fact)) throw new Error(message("workflow.conflicting.evidence.id.in.briefs") + fact.id);
+        facts.set(fact.id, fact);
+      }
+      briefRun.bundle.facts = [...facts.values()];
+    }
+    // The report/resume depends on these full arguments. Unlike auxiliary
+    // archives, a missing brief archive must stop this experimental path.
+    if (stage !== "base_research" && briefRun.bundle.errors[stage].length) throw new Error(message("workflow.brief.binding.failed") + briefRun.bundle.errors[stage].map(row => row.label + " " + row.error).join("；"));
+  }
+  // Archive the raw value immediately. Later stages and durable checkpoints
+  // retain the compact form, but failure/resume cannot discard this evidence.
+  if (capture) {
+    capture.agents += agentsStarted ?? 0;
+    return Array.isArray(value) ? value : [];
+  }
+  requireCompleteStage(stage, value, args, balanceError(), partial);
+  beforeCheckpoint?.(value);
+  policyRun?.validate(stage, value, args);
+  if (policyRun) policyRun.gateway.stageResults[stage] = structuredClone(value);
+  const result = compact(value);
+  exec.signal?.throwIfAborted();
+  checkCancellation(await saveCheckpoint(client, {cycle_id:cycleId,stage,result,archives:{[stage]:value,...(briefRun ? {research_briefs:briefRun.bundle} : {})},agents_started:agentsStarted,evidence_count:evidenceCount(result),
+    ...(briefRun ? { research_format: BRIEF_FORMAT } : {}),
+    ...(thinking ? { research_thinking: THINKING_POLICY } : {}),
+    ...(policyRun ? { evidence_registry: policyRun.registry(), tool_policy: policyRun.gateway.summary() } : {})}));
+  return briefRun ? value : result;
+}
+
 /** Register the deterministic multi-stage analysis tool. */
 export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptimization = false, sharedResearch = false, researchPolicy = "off", lightweightResults = false, uniformOutput = false, strictEvidence = true, researchRoles = false, deduplicateResearch = false, researchBriefs = false, selectiveFastThinking = false, singleConversationBaseResearch = false } = {}) {
   if (!["off", "observe", "enforce"].includes(researchPolicy)) throw new Error("researchPolicy must be off, observe or enforce");
@@ -606,7 +758,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
   const thinking = selectiveFastThinking ? installResearchThinking(ctx) : null;
   const policy = researchPolicy !== "off" || researchRoles || deduplicateResearch ? installResearchPolicy(ctx, { schemas: WORKFLOW_AGENT_SCHEMAS, strictEvidence, uniformOutput, researchRoles }) : null;
   const collectShared = sharedResearch || cacheOptimization || Boolean(policy) || researchBriefs;
-  const cachedScripts = researchBriefs ? briefWorkflowScripts(WORKFLOW_AGENT_SCHEMAS) : collectShared ? cacheWorkflowScripts(WORKFLOW_AGENT_SCHEMAS, { researchRoles, singleBase: singleConversationBaseResearch }) : null;
+  const baselineScripts = researchBriefs ? briefWorkflowScripts(WORKFLOW_AGENT_SCHEMAS) : collectShared ? cacheWorkflowScripts(WORKFLOW_AGENT_SCHEMAS, { researchRoles, singleBase: singleConversationBaseResearch }) : null;
   const summarize = lightweightResults ? analysisSummary : value => value;
   const activeRuns = new Map();
   installCoordinatorGuard(ctx);
@@ -679,6 +831,11 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
       const normalizedMarket = String(market ?? "").trim().toLowerCase();
       if (!MARKETS.has(normalizedMarket)) throw new Error(message("workflow.market.must.be.cn.hk.us.or.etf"));
       const autonomous = process.env.ATA_AUTONOMOUS_ROUND === "1";
+      if (process.env.ATA_READONLY_STUDY) {
+        if (!process.env.INVESTMENT_CYCLE_ID || normalizedMarket !== "us") throw new Error("Missing study binding");
+        submit = false;
+        requestedCycleId = process.env.INVESTMENT_CYCLE_ID;
+      }
       if (submit && !autonomous) throw new Error(message("workflow.a.manual.conversation.cannot.submit.directly.present.the.plan.and.obtain.user.ap"));
       const symbols = uniqueSymbols(Array.isArray(requestedSymbols) ? requestedSymbols : []);
       const symbolsSource = resolveSymbolsSource(requestedSource, symbols, autonomous);
@@ -743,8 +900,10 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
       }
       let started = false;
       let gateway;
+      const warnings = [];
       try {
-        const [status, portfolio, mandatePayload, configPayload, previousPayload] = await Promise.all([
+        stageSample("startup",0,0);
+        const [status, account, mandatePayload, configPayload, previousPayload] = await Promise.all([
           client.get("/api/status"),
           client.get("/api/portfolio/"+normalizedMarket),
           client.get("/api/mandate"),
@@ -752,6 +911,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           client.get("/api/analysis/runs?market="+normalizedMarket+"&limit=3").catch(() => ({runs:[]})),
         ]);
         if (status?.control?.kill_switch || status?.control?.kill_switch_active) throw new Error(message("workflow.the.engine.is.paused.or.emergency.stopped.no.analysis.round.was.started"));
+        let portfolio=account;
         const holdings = holdingMap(portfolio);
         const holdingSymbols = Object.keys(holdings);
         const config = configPayload?.config ?? {};
@@ -762,6 +922,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
         let targets = uniqueSymbols(symbols);
         let screeningNote = null;
         let screeningAudit = null;
+        let holdingsOnly = false;
         if (targets.length === 0) {
           const admission = await saveRunState(client, "/api/analysis/runs/start", {cycle_id:cycleId,market:normalizedMarket,label:safeLabel,symbols:[],symbols_source:"screening",submit:Boolean(submit)});
           started = true;
@@ -770,11 +931,14 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           // Reuse the cached screening only while it is fresh (30 minutes);
           // otherwise re-screen so an autonomous round never runs on a stale pool.
           const SCREENING_TTL_MS = Number(config?.screening?.refresh_minutes ?? 30) * 60 * 1000;
-          let screeningPayload = await client.get("/api/screening/"+normalizedMarket);
+          const savedScreen = admission.analysis?.checkpoints?.screening?.result;
+          let screeningPayload = savedScreen ? {cached:true, screening:savedScreen} : await client.get("/api/screening/"+normalizedMarket);
           const cachedScreening = screeningPayload?.screening;
           const cachedAt = Date.parse(String(cachedScreening?.generated_at ?? cachedScreening?.audited_at ?? ""));
-          const screeningFresh = Boolean(screeningPayload?.cached && cachedScreening?.research_symbols && Number.isFinite(cachedAt) && (Date.now() - cachedAt) <= SCREENING_TTL_MS);
-          if (!screeningFresh) {
+          stageSample("screening",0,0);
+          const forceRefresh = admission.analysis?.scheduled_slot && normalizedMarket === "us" && process.env.ATA_SERVER_MODE === "1";
+          const screeningFresh = !forceRefresh && Boolean(screeningPayload?.cached && cachedScreening?.research_symbols && Number.isFinite(cachedAt) && (Date.now() - cachedAt) <= SCREENING_TTL_MS);
+          if (!savedScreen && !screeningFresh) {
             screeningPayload = await client.issue("run_screening", {market:normalizedMarket}, {requestedBy:"dsh-analysis-workflow",timeoutMs:300000});
           }
           const screening = screeningPayload?.screening ?? screeningPayload;
@@ -782,11 +946,30 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           screeningNote = message("workflow.targets.came.from.screening.and.holdings.screened.within.the.automatic.round");
           targets = selected;
           screeningAudit = screening?.audit ?? screening;
+          const frozenPolicy=admission.analysis?.research_policy;
+          if (!savedScreen && frozenPolicy?.plan_version===OPPORTUNITY_VERSION &&
+              admission.analysis?.research_study===STUDY && !submit && !admission.analysis.submit &&
+              !screeningAudit.quote_health?.blocked) {
+            const due=(frozenPolicy.rechecks??[]).filter(x=>!holdings[x.symbol]).slice(0,1);
+            if (due.length) {
+              targets=uniqueSymbols([...due.map(x=>x.symbol),...selected]).slice(0,Math.max(1,selected.length));
+              screeningAudit={...screeningAudit,research_symbols:targets,opportunity_rechecks:due};
+            }
+          }
+          holdingsOnly = !targets.length && admission.analysis?.scheduled_slot && normalizedMarket === "us" &&
+            screeningAudit?.selection_version === 4 && holdingContext(holdings, [], screeningAudit).length > 0;
           await saveRunState(client, "/api/analysis/runs/update", {cycle_id:cycleId,stage:"screening",event:"checkpoint",result:screeningAudit});
         } else {
           screeningNote = message("workflow.targets.were.explicitly.selected.by.the.caller") + symbolsSource + message("workflow.screening.pool.securities.were.not.added");
         }
-        if (targets.length === 0) throw new Error(message("workflow.screening.and.holdings.are.empty.analysis.cannot.start"));
+        if (!holdingsOnly && !targets.length && (screeningAudit?.scored_count > 0 || screeningAudit?.quote_health?.blocked)) {
+          const note = screeningAudit?.quote_health?.blocked ? "行情覆盖不足，暂停新开仓 / Insufficient verified quotes." : process.env.ATA_OUTPUT_LANGUAGE === "en" ? "No candidate met the quality floor. No orders." : "本轮已评分，无标的达到研究门槛，保持原仓位。";
+          const saved = await saveRunState(client, "/api/analysis/runs/complete", {
+            cycle_id:cycleId, decisions:[], warnings:[note], execution:{status:"no_candidates", fills:[]},
+          });
+          return {...summarize(saved.analysis),done:true,screening_note:note};
+        }
+        if (!holdingsOnly && targets.length === 0) throw new Error(message("workflow.screening.and.holdings.are.empty.analysis.cannot.start"));
         if (targets.length > maxUniverse) throw new Error("每轮最多研究8只标的 / At most 8 securities per research round");
 
         const researchRounds = Math.max(1,Math.min(3,Number(workflowConfig.research_debate_rounds ?? 1)));
@@ -804,9 +987,48 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           return {...summarize(saved.run),execution:saved.execution,resumed:true,done:true};
         }
         const checkpoints = runState.checkpoints ?? {};
-        const mandate = mandatePayload?.mandate ?? {};
-        const memory = (previousPayload?.runs ?? []).filter((row) => row.cycle_id !== cycleId).slice(0, Number(workflowConfig.memory_entries_per_role ?? 6)).map((row) => ({decisions:row.decisions??[],warnings:row.warnings??[],completed_at:row.completed_at}));
-        const minimumAnalysts = Math.max(4, Number(workflowConfig.minimum_base_analysts ?? 4));
+        const mandate = runState.round_mandate ?? mandatePayload?.mandate ?? {};
+        const versionTag = runState.research_policy?.plan_version;
+        const opportunity = versionTag===OPPORTUNITY_VERSION;
+        const planStudy = runState.research_study === STUDY && (versionTag === PLAN_VERSION || opportunity);
+        if (versionTag && !planStudy) throw new Error("Incompatible plan version");
+        const study = runState.research_study === STUDY && !planStudy;
+        const readOnly = Boolean(runState.research_study);
+        const scheduledArm = runState.scheduled_slot && runState.label === "close" &&
+          runState.close_trial?.arm === runState.research_study && [STUDY,"consensus-watch-v1"].includes(runState.research_study);
+        if ((process.env.ATA_READONLY_STUDY && process.env.ATA_READONLY_STUDY !== runState.research_study) ||
+            (readOnly && (normalizedMarket !== "us" || submit || runState.submit ||
+             (runState.scheduled_slot ? !scheduledArm : !(study || planStudy)) || !collectShared || policy || uniformOutput))) {
+          throw new Error("Incompatible or submittable study configuration");
+        }
+        const liveReview = runState.scheduled_slot && normalizedMarket==="us" && !readOnly && collectShared &&
+          !researchBriefs && !policy && !uniformOutput;
+        const schemas = opportunity ? opportunitySchemas(WORKFLOW_AGENT_SCHEMAS,runState.research_policy.plan_revision>=4) : planStudy ? planSchemas(WORKFLOW_AGENT_SCHEMAS) : study ? studySchemas(WORKFLOW_AGENT_SCHEMAS) :
+          liveReview ? structuredClone(WORKFLOW_AGENT_SCHEMAS) : WORKFLOW_AGENT_SCHEMAS;
+        // The four ballots share one schema in the clone. Keep manual and study contracts unchanged.
+        if (liveReview) Object.assign(schemas.trader.properties,{
+          prerequisite: {type:"string"},
+          entry_status: {type:"string",enum:["support","reserve","pending","veto"]},
+          future_event_date: {type:"string"}
+        });
+        if (study || liveReview || planStudy) for (const schema of Object.values(schemas)) assertObjectJsonSchema(schema);
+        const cachedScripts = planStudy ? planScripts(cacheWorkflowScripts(schemas),schemas,opportunity?checkedPlans:null) :
+          !study && !liveReview ? baselineScripts : researchBriefs ? briefWorkflowScripts(schemas)
+          : cacheWorkflowScripts(schemas, {singleBase:singleConversationBaseResearch});
+        const audit = checkpoints.screening?.result ?? screeningAudit ?? runState.screening?.audit;
+        const scheduledReview = runState.scheduled_slot && normalizedMarket === "us" && audit?.selection_version === 4;
+        if (audit?.quote_health?.blocked) warnings.push("行情覆盖不足，仅复核持仓 / Insufficient verified quotes, holdings only.");
+        // Keep historical comparisons and the control arm on their frozen protocol.
+        const independent = study || (opportunity && runState.research_policy.plan_revision>=4) ||
+          (liveReview && scheduledReview);
+        const positions = scheduledReview ? holdingContext(holdings, targets, audit) : [];
+        const positionSymbols = positions.map(p => p.symbol);
+        const holdingReview = positions.length ? {
+          instructions:"对下列原持仓逐只独立复核，逐股返回 HOLD 或 SELL。核查成本、现价和风险变化。仅在证据充分且有明确减仓理由时给出 SELL 与目标权重，报价缺失则 HOLD。禁止加仓、做空或编造事实。逐项比较持有、部分减仓、清仓。仅波动或集中度增加时优先比较部分减仓，说明保留仓位和再评估条件。清仓应说明持有逻辑破坏的可验证事实。SELL 的 target_weight 是剩余目标权重，0 表示清仓。未来催化填写 future_event_date（YYYY-MM-DD），与行情日冲突须先核实。",
+          positions:independent ? positions.map(({previous,...current})=>current) : positions,
+        } : undefined;
+        const memory = independent ? [] : (previousPayload?.runs ?? []).filter((row) => !row.research_study && row.cycle_id !== cycleId).slice(0, Number(workflowConfig.memory_entries_per_role ?? 6)).map((row) => ({decisions:row.decisions??[],warnings:row.warnings??[],completed_at:row.completed_at}));
+        const minimumAnalysts = Object.keys(ROLE_INSTRUCTIONS).length;
         const minimumCitations = Math.max(1, Number(workflowConfig.minimum_citations ?? 1));
         const requireCitations = workflowConfig.require_citations !== false;
 
@@ -820,7 +1042,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
         const context = researchBriefs ? briefContext({ portfolio, mandate, targets, researchRounds, riskRounds }) : null;
         const restoredBriefs = researchBriefs && savedStages.length ? (await client.get("/api/analysis/evidence?cycle_id=" + encodeURIComponent(cycleId) + "&stage=research_briefs"))?.evidence : null;
         if (researchBriefs && savedStages.length && (restoredBriefs?.format !== BRIEF_FORMAT || restoredBriefs.context !== context)) throw new Error(message("workflow.brief.archive.is.missing.or.account.mandate.changed.use.a.new.cycle.id"));
-        if (researchBriefs && savedStages.some(stage => !Array.isArray(restoredBriefs?.stages?.[stage]) || restoredBriefs.errors?.[stage]?.length)) throw new Error(message("workflow.completed.stage.brief.archives.are.incomplete.use.a.new.cycle.id"));
+        if (researchBriefs && savedStages.some(stage => !Array.isArray(restoredBriefs?.stages?.[stage]) || (stage !== "base_research" && restoredBriefs.errors?.[stage]?.length))) throw new Error(message("workflow.completed.stage.brief.archives.are.incomplete.use.a.new.cycle.id"));
         const briefRun = researchBriefs ? { bundle: restoredBriefs ?? {format:BRIEF_FORMAT,context,stages:{},facts:[]} } : null;
 
         const inheritedRegistry = Object.values(checkpoints).flatMap(row => row?.evidence_registry ?? []);
@@ -838,10 +1060,70 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           }
         }
         const registry = () => [...new Map([...inheritedRegistry, ...evidenceIndex(gateway?.archive ?? [])].map(row => [row.id, row])).values()];
-        const policyRun = policy ? { policy, gateway, symbols: targets, registry,
-          validate: (stage, value, task) => { if (strictEvidence) validateStage(stage, value, WORKFLOW_AGENT_SCHEMAS, targets, registry(), task); } } : null;
-        const runStage = async (stage, script, args, maxAgents) => {
+        const policyRun = policy ? { policy, gateway, strict:strictEvidence, symbols: targets, registry,
+          validate: (stage, value, task) => { if (strictEvidence) validateStage(stage, value, WORKFLOW_AGENT_SCHEMAS,
+            task.holdingReview ? [...targets,...positionSymbols] : targets, registry(), task); } } : null;
+        const runStage = async (stage, script, args, maxAgents, beforeCheckpoint, capture) => {
           args.output_language = runState?.output_language ?? "zh";
+          const legacyStudy = opportunity && (runState.research_policy.plan_revision ?? 1) < 3;
+          if (!legacyStudy) args.evidenceInstructions = evidenceInstructions(stage,independent);
+          if (independent) {
+            args.independent=true;
+            if (args.portfolio) args.portfolio=accountFacts(args.portfolio);
+            if (args.holdings) args.holdings=Object.fromEntries(Object.entries(args.holdings).map(([s,h])=>[s,positionFacts(h)]));
+            if (stage==="base_research" && args.packets) {
+              args.packets=Object.fromEntries(Object.entries(args.packets).map(([s,p])=>
+                [s,{...p,memory:[],holding:null,mandate:{}}]));
+            }
+            if (stage==="research_debate") {
+              args.research=args.research.map(observationFacts);
+              args.entries=Object.fromEntries(Object.entries(args.entries??{}).map(([s,e])=>[s,quoteFacts(e,args.marketFacts?.[s])]));
+            }
+          }
+          if (planStudy) {
+            args.planVersion=versionTag;
+            if (opportunity && args.mandate) {
+              const {min_confidence,three_vote_size_pct,...studyMandate}=args.mandate;
+              args.mandate=studyMandate;
+            }
+            args.roleStudy=(opportunity?opportunityInstructions:planInstructions)(runState.research_policy.plan_examples !== false, legacyStudy);
+            args.allowUnmappedRole=true;
+            if (stage==="base_research") {
+              args.packets=Object.fromEntries(Object.entries(args.packets).map(([symbol,p])=>[symbol,opportunity?opportunityPacket(p):researchPacket(p)]));
+              args.memory=[];
+            }
+          } else if (study) args.roleStudy = studyInstructions(mandate.profile);
+          else if (scheduledReview && liveReview) args.roleStudy = ROLE_TASKS;
+          if (independent) {
+            const tasks={...factTasks};
+            if (opportunity) {
+              // Keep plan schema requirements while dropping action examples on ballots.
+              for (const id of ["research-manager","risk-manager"]) tasks[id]+=args.roleStudy[id];
+              tasks.trader="核对各方案的时机、第一道阻力与当前报价。";
+            } else if (study) {
+              tasks["research-manager"]=ROLE_TASKS["research-manager"];
+              for (const id of ["trader","portfolio-draft","risk-manager","portfolio-manager"])
+                tasks[id]+=" "+studyBallotInstructions(mandate.profile);
+            }
+            args.roleStudy={...args.roleStudy,...tasks};
+          }
+          if (scheduledReview && !readOnly) args.allowUnmappedRole = true;
+          if (args.mandate && !holdingsOnly && !planStudy) {
+            args.voteInstructions = voteInstructions(args.mandate);
+            if (scheduledReview && runState.research_policy && !study) args.voteInstructions += "已决定等待具体价位时，补记 watch_direction（向上突破 above、向下回落 below）、watch_expiry_days（交易日）与 invalidation（失效条件）。缺少依据不猜填。";
+          }
+          if (scheduledReview && !readOnly && args.voteInstructions) {
+            args.voteInstructions += " 现价可买填 entry_status=support，普通保留 reserve 且 buy_veto=false，必要前提 pending 并写 prerequisite，明确反对 veto，后二者 buy_veto=true。行动信心与行情方向分开。用证据确定价格后复核双边各0.1%滑点后收益风险至少1.5。到价、突破、卖后反弹只触发重查，不能沿用旧批准。突破观察须有收盘和前20个完整交易日均量确认，回踩须有企稳依据。缺乏依据可放弃，不编造触发价或事件。";
+          }
+          if (independent && !holdingsOnly && ["portfolio_draft","risk_review","final_decision"].includes(stage)) {
+            args.voteInstructions=(args.voteInstructions??"")+ballotTask;
+          }
+          if (holdingsOnly && ["base_research","research_debate"].includes(stage)) {
+            if (!checkpoints[stage]) checkCancellation(await saveRunState(client, "/api/analysis/runs/update", {
+              cycle_id:cycleId,stage,event:"checkpoint",result:[],agents_started:0,
+            }));
+            return [];
+          }
           if (policy) args.evidence_registry = registry();
           if (briefRun) args.brief_facts = briefRun.bundle.facts;
           const saved = checkpoints[stage]?.result;
@@ -849,59 +1131,240 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
             const restored = (await client.get("/api/analysis/evidence?cycle_id=" + encodeURIComponent(cycleId) + "&stage=" + stage).catch(() => null))?.evidence ?? ((researchRoles || researchBriefs) ? null : saved);
             if (restored == null) throw new Error(message("workflow.full.research.archives.are.missing.lossless.resume.is.unavailable.resolve.this.i"));
             const value = researchBriefs ? restored : compact(restored);
-            requireCompleteStage(stage, value, args);
+            requireCompleteStage(stage, value, args, undefined, !briefRun && !policyRun?.strict);
             policyRun?.validate(stage, value, args);
             if (gateway) gateway.stageResults[stage] = value;
             return value;
           }
           return executeStage(ctx, client, exec, activeRuns, cycleId, stage,
-            uniformOutput ? uniformScript(script, WORKFLOW_AGENT_SCHEMAS) : script, args, maxAgents, policyRun, briefRun, thinking);
+            uniformOutput ? uniformScript(script, WORKFLOW_AGENT_SCHEMAS) : script, args, maxAgents, policyRun, briefRun, thinking, meter,
+            runState.scheduled_slot ? beforeCheckpoint : undefined, capture);
         };
         await saveRunState(client, "/api/analysis/runs/update", {cycle_id:cycleId,stage:"data_preparation",event:"stage_start"});
-        const packets = collectShared && checkpoints.base_research?.result && (researchRoles || researchBriefs)
+        const factsFor=p=>opportunity?opportunityPacket(p).market_facts:researchPacket(p).market_facts;
+        let frozen;
+        const skipped=[];
+        if (opportunity) {
+          // Freeze rejected candidates as well. Never refill a historical sample on retry.
+          const rechecks=new Map(audit?.opportunity_rechecks?.map(x=>[x.symbol,x]));
+          const screen=p=>{
+            const packet=opportunityPacket(p), result=prefilter(packet);
+            if (holdings[p.symbol]) return {...result,passed:false,reason:"existing_holding"};
+            const alert=rechecks.get(p.symbol);
+            return alert && !packet.market_facts.error ?
+              {...result,passed:true,reason:"trigger_reanalysis",review_alert:{
+                plan_id:alert.plan_id,observed_at:alert.at,observed_price:alert.price,
+                needs_new_plan:!!alert.needs_new_plan}} : result;
+          };
+          if (checkpoints.data_preparation || checkpoints.base_research || runState.automatic_retry) {
+            frozen=(await client.get("/api/analysis/evidence?cycle_id="+encodeURIComponent(cycleId)+"&stage=shared_research")
+              .catch(error=>{
+                if (!checkpoints.data_preparation && !checkpoints.base_research && !runState.started_agents &&
+                    String(error).includes("HTTP 404:")) return null;
+                throw error;
+              }))?.evidence;
+            if (!frozen && (checkpoints.data_preparation || checkpoints.base_research || runState.started_agents))
+              throw new Error("Cannot resume without the original study inputs");
+          }
+          frozen??=await collectResearchPackets(ctx,client,targets,normalizedMarket,{researchRoles,screen,signal:exec.signal,
+              outputLanguage:runState.output_language??"zh"});
+          if (targets.some(s=>frozen?.[s]?.symbol!==s || typeof frozen[s].screening?.passed!=="boolean"))
+            throw new Error("Missing frozen opportunity screen");
+          const receipt=await client.post("/api/analysis/runs/archive",{cycle_id:cycleId,stages:{shared_research:frozen}},{timeoutMs:120000});
+          if (!receipt?.archive_dir) throw new Error("Opportunity archive unavailable");
+          for (const s of targets) {
+            const screen=frozen[s].screening;
+            if (!screen.passed) skipped.push({symbol:s,action:"WATCH",target_weight:0,confidence:0,
+              study_only:true,screening:screen,reason:"初筛未通过 / "+screen.reason,evidence_ids:[],
+              entry_review:{price:screen.price,time:screen.time},buy_consensus:{votes:null,blockers:[screen.reason],first_blocker:screen.reason}});
+          }
+          targets=targets.filter(s=>frozen[s].screening.passed);
+          portfolio=studyAccount(account,frozen[targets[0]]?.screening.time?.slice(0,10),audit?.holding_reviews);
+          if (!targets.length && !positions.length) {
+            const result={decisions:skipped,policy_version:versionTag,raw_final_votes:[]};
+            const saved=await saveRunState(client,"/api/analysis/runs/update",{cycle_id:cycleId,stage:"final_decision",
+              event:"execution_ready",result,decisions:skipped,warnings});
+            checkCancellation(saved);
+            await client.post("/api/analysis/runs/archive",{cycle_id:cycleId,stages:{final_decision:result}});
+            return {...summarize(saved.analysis),decisions:skipped,execution:{status:"study_only"},study:runState.research_study};
+          }
+          if (!targets.length) holdingsOnly=true;
+        }
+        const validateBase = (rows,expected = targets) => validBaseResearch(study ? rows.map(row => ({...row,
+          analyses:(row.analyses ?? []).filter(a => a && Number.isFinite(a.evidence_quality) &&
+            a.evidence_quality >= 0 && a.evidence_quality <= 1 &&
+            (a.stance !== "neutral" || ["missing","offsetting","immaterial"].includes(a.neutral_reason)))
+        })) : rows, minimumAnalysts, minimumCitations, requireCitations, expected);
+        const serial = scheduledReview && process.env.ATA_SERVER_MODE === "1" && !holdingsOnly &&
+          collectShared && !policy && !researchBriefs && !uniformOutput && !singleConversationBaseResearch &&
+          !checkpoints.research_debate && (!checkpoints.base_research || runState.automatic_retry);
+        let stream;
+        const baseMeter = {agents:0}, debateMeter = {agents:0};
+        const commitSerial = async (stage, value, agents) => {
+          exec.signal?.throwIfAborted();
+          const result = compact(value);
+          checkCancellation(await saveCheckpoint(client, {cycle_id:cycleId,stage,result,archives:{[stage]:value},
+            agents_started:agents,evidence_count:evidenceCount(result),
+            ...(thinking ? {research_thinking:THINKING_POLICY} : {})}));
+          return result;
+        };
+        if (serial) {
+          const revision=runState.research_policy?.plan_revision;
+          const planTag=versionTag + (revision ? "-r"+revision : "");
+          const version = JSON.stringify([planStudy ? planTag + (runState.research_policy.plan_examples===false ? "-plain" : "-examples") : independent ? "stock-v2-blind" : "stock-v1",audit.selection_strategy,audit.generated_at,runState.research_study,
+            runState.output_language,researchRounds,mandate,Object.entries(holdings).map(([s,h])=>[s,h.shares,h.costPrice])]);
+          const restore = runState.automatic_retry ? (await client.get("/api/analysis/evidence?cycle_id=" +
+            encodeURIComponent(cycleId) + "&stage=stock_progress").catch(error=>{
+              if (String(error).includes("HTTP 404:")) return null;
+              throw error;
+            }))?.evidence : null;
+          if ((restore || checkpoints.base_research) && restore?.version !== version) throw new Error("Cannot resume with changed holdings or mandate");
+          stream = await researchSerial({symbols:targets,cycle:cycleId,version,restore,
+            check:async () => {
+              exec.signal?.throwIfAborted();
+              checkCancellation(await client.get("/api/analysis/run?cycle_id="+encodeURIComponent(cycleId)));
+            },
+            minimumTime:()=>!process.env.ATA_ROUND_DEADLINE_MS || Number(process.env.ATA_ROUND_DEADLINE_MS)-Date.now()>360000,
+            collect:async symbol=>frozen?.[symbol]??(await collectResearchPackets(ctx,client,[symbol],normalizedMarket,{
+              memory:study || planStudy ? [] : memory, mandate:study || planStudy ? {} : mandate, holdings:study || planStudy ? {} : holdings,
+              researchRoles,outputLanguage:runState.output_language ?? "zh",signal:exec.signal}))[symbol],
+            base:async (symbol,packet,roles=Object.keys(ROLE_INSTRUCTIONS)) =>
+              (await runStage("base_research",cachedScripts?.base_research ?? BASE_RESEARCH_SCRIPT,
+                {symbols:[symbol],market:normalizedMarket,roles,role_instructions:ROLE_INSTRUCTIONS,
+                memory,packets:{[symbol]:packet},research_roles:researchRoles},roles.length,undefined,baseMeter))?.[0],
+            validate:(row,symbol)=>validateBase([row],[symbol]).coverage[0],
+            debate:async (row,packet)=>(await runStage("research_debate",cachedScripts?.research_debate ?? RESEARCH_DEBATE_SCRIPT,
+              {research:[row],mandate,holdings,rounds:researchRounds,
+                ...(planStudy||independent?{marketFacts:{[row.symbol]:planStudy ? factsFor(packet) : marketFacts(packet)}}:{}),entries:{[row.symbol]:entryContext(row.symbol,
+                packet,audit.candidates?.find(x=>x.symbol===row.symbol))}},2*researchRounds+2,undefined,debateMeter))?.[0],
+            save:async state=>{
+              const receipt = await saveRunState(client,"/api/analysis/runs/archive",{cycle_id:cycleId,stages:{stock_progress:state}});
+              if (!receipt?.archive_dir) throw new Error("Stock checkpoint was not persisted");
+            }
+          });
+          if (stream.skipped.length) warnings.push("临近时限，未完成研究，仅记录观察 / Deadline: "+stream.skipped.join(", "));
+          if (!Object.keys(stream.debates).length) throw new Error("No usable individual debates / 无有效个股辩论");
+        }
+        const packets = frozen ?? stream?.packets ?? (collectShared && checkpoints.base_research?.result && (researchRoles || researchBriefs || study || planStudy || (scheduledReview && collectShared && !holdingsOnly))
           ? (await client.get("/api/analysis/evidence?cycle_id=" + encodeURIComponent(cycleId) + "&stage=shared_research").catch(() => null))?.evidence
           : collectShared && !checkpoints.base_research?.result
-          ? await collectResearchPackets(ctx, client, targets, normalizedMarket, { memory, mandate, holdings, researchRoles, outputLanguage:runState.output_language ?? "zh", signal: exec.signal,
+          ? await collectResearchPackets(ctx, client, targets, normalizedMarket, { memory:study || planStudy ? [] : memory, mandate:study || planStudy ? {} : mandate, holdings:study || planStudy ? {} : holdings, researchRoles, outputLanguage:runState.output_language ?? "zh", signal: exec.signal,
             ...(policy ? { read: (tool, args, symbol) => policy.prefetch(gateway, tool, args, exec.signal, symbol, exec.agent) } : {}) })
-          : undefined;
+          : undefined);
         if (gateway) gateway.packets = packets;
-        if ((researchRoles || researchBriefs) && checkpoints.base_research?.result && !packets) throw new Error(message("workflow.shared.original.research.material.is.missing.lossless.resume.is.unavailable.use."));
-        const collectionWarnings = [];
-        if (packets) {
+        if ((researchRoles || researchBriefs || study || planStudy || (scheduledReview && collectShared && !holdingsOnly)) && checkpoints.base_research?.result && !packets) throw new Error(message("workflow.shared.original.research.material.is.missing.lossless.resume.is.unavailable.use."));
+        if (packets && !frozen) {
           // Preserve the full normalized inputs before model prompts shorten
           // verbose text. Provider choice, source dates and gaps remain auditable.
           try {
             const archive = await client.post("/api/analysis/runs/archive", { cycle_id: cycleId, stages: { shared_research: packets } }, { timeoutMs: 120000 });
-            if (archive.archive_dir === null) collectionWarnings.push(message("workflow.shared.evidence.archive.was.not.written.traceability.is.incomplete"));
-          } catch { collectionWarnings.push(message("workflow.shared.evidence.archive.request.failed.traceability.is.incomplete")); }
+            if (archive.archive_dir === null) warnings.push(message("workflow.shared.evidence.archive.was.not.written.traceability.is.incomplete"));
+          } catch { warnings.push(message("workflow.shared.evidence.archive.request.failed.traceability.is.incomplete")); }
         }
         if (collectShared) checkCancellation(await client.get("/api/analysis/run?cycle_id=" + encodeURIComponent(cycleId)));
         await saveRunState(client, "/api/analysis/runs/update", {cycle_id:cycleId,stage:"data_preparation",event:"checkpoint",result:{symbols:targets}});
-        const base = await runStage("base_research",(singleConversationBaseResearch ? cachedScripts?.base_research_single : null) ?? cachedScripts?.base_research ?? BASE_RESEARCH_SCRIPT,{symbols:targets,market:normalizedMarket,roles:Object.keys(ROLE_INSTRUCTIONS),role_instructions:ROLE_INSTRUCTIONS,memory,packets,research_roles:researchRoles},targets.length*4);
-        const validation = validBaseResearch(base,minimumAnalysts,minimumCitations,requireCitations,targets);
-        const successRatio = validation.good.length / targets.length;
-        const requiredRatio = Math.max(0,Math.min(1,Number(workflowConfig.minimum_symbol_research_success_ratio ?? 0.8)));
-        if (successRatio < requiredRatio) throw new Error(message("workflow.base.research.success.ratio") + successRatio.toFixed(2) + message("workflow.is.below.threshold") + requiredRatio.toFixed(2) + message("workflow.fail.safe.rules.block.submission.for.this.round"));
-        const failedHoldings = validation.failed.filter((symbol) => holdingSymbols.includes(symbol));
-        const debate = await runStage("research_debate",cachedScripts?.research_debate ?? RESEARCH_DEBATE_SCRIPT,{research:validation.good,mandate,holdings,rounds:researchRounds},Math.max(1,validation.good.length*(2*researchRounds+2)));
-        const recommendations = (Array.isArray(debate) ? debate : []).map((row) => row?.trader).filter(Boolean);
-        const draft = await runStage("portfolio_draft",cachedScripts?.portfolio_draft ?? PORTFOLIO_SCRIPT,{portfolio,mandate,recommendations},1);
-        const risk = await runStage("risk_review",cachedScripts?.risk_review ?? RISK_SCRIPT,{draft,portfolio,mandate,recommendations,research:validation.good,rounds:riskRounds},3*riskRounds+1);
-        const finalResult = await runStage("final_decision",cachedScripts?.final_decision ?? FINAL_SCRIPT,{risk,recommendations,mandate},1);
-        const decisionSymbols = uniqueSymbols([...validation.good.map(row => row.symbol), ...failedHoldings]);
-        const decisions = enforceCashDeployment(normalizedDecisions(finalResult?.decisions,decisionSymbols,failedHoldings),recommendations,portfolio,mandate);
-        if (finalResult && typeof finalResult === "object") finalResult.decisions = decisions;
-        try {
-          await client.post("/api/analysis/runs/archive", { cycle_id: cycleId, stages: { final_decision: { ...(finalResult || {}), decisions } } }, { timeoutMs: 120000 });
-        } catch { /* the report will still use the canonical run decisions */ }
-        const warnings = [...collectionWarnings, ...validation.failed.map((symbol) => holdingSymbols.includes(symbol) ? symbol+message("workflow.base.research.incomplete.forced.hold") : symbol+message("workflow.base.research.incomplete.excluded.from.candidate.decisions"))];
+        const base = stream && !checkpoints.base_research
+          ? await commitSerial("base_research",Object.values(stream.bases),baseMeter.agents)
+          : await runStage("base_research",(singleConversationBaseResearch ? cachedScripts?.base_research_single : null) ?? cachedScripts?.base_research ?? BASE_RESEARCH_SCRIPT,{symbols:targets,market:normalizedMarket,roles:Object.keys(ROLE_INSTRUCTIONS),role_instructions:ROLE_INSTRUCTIONS,memory,packets,research_roles:researchRoles},targets.length*4, rows => {
+          if (!validateBase(rows).coverage.some(row => row.analyses.length)) throw new Error(message("workflow.no.usable.base.research"));
+        });
+        const validation = validateBase(base);
+        const successRatio = targets.length ? validation.good.length / targets.length : null;
+        const incomplete = validation.coverage.filter(row => row.missing_roles.length > 0);
+        const coverageNotes = new Map(incomplete.map(row => [row.symbol, message("workflow.base.research.coverage.note", {
+          symbol: row.symbol,
+          completed: row.analyses.length,
+          missing: row.missing_roles.map(role => message("workflow.base.research.role." + role)).join(", "),
+          percent: 100 * row.confidence_multiplier,
+        })]));
+        warnings.push(...coverageNotes.values());
+        const research = validation.coverage.filter(row => row.analyses.length > 0);
+        if (!research.length && !holdingsOnly) throw new Error(message("workflow.no.usable.base.research"));
+        const facts = planStudy || independent ? Object.fromEntries(targets.map(symbol=>
+          [symbol,planStudy ? factsFor(packets?.[symbol]) : marketFacts(packets?.[symbol]??{})])) : undefined;
+        const entries = (scheduledReview || study || planStudy) && packets ? Object.fromEntries(targets.map(symbol => [symbol,
+          entryContext(symbol, packets?.[symbol], audit?.candidates?.find(row => row.symbol === symbol))])) : undefined;
+
+        const debate = stream
+          ? await commitSerial("research_debate",Object.values(stream.debates),debateMeter.agents)
+          : await runStage("research_debate",cachedScripts?.research_debate ?? RESEARCH_DEBATE_SCRIPT,{research,mandate,holdings,entries,marketFacts:facts,rounds:researchRounds},research.length*(2*researchRounds+2));
+        const proposals = debate.filter(row => row.symbol === row.trader?.symbol &&
+          (!study || (["bullish","neutral","bearish"].includes(row.manager?.direction) &&
+            Number.isFinite(row.manager?.evidence_quality) && row.manager.evidence_quality >= 0 &&
+            row.manager.evidence_quality <= 1 && ["normal","probe","wait","pass"].every(k => row.trader.alternatives?.[k]?.trim()))))
+          .map(row => row.trader);
+        const debated = new Set(proposals.map(row => row.symbol));
+        const complete = validation.good.filter(row => debated.has(row.symbol));
+        for (const row of validation.good.filter(row => !debated.has(row.symbol))) {
+          const note = row.symbol + (runState.output_language === "en" ? " incomplete debate, watch only." : " 辩论结果缺失或代码不符，仅观察。");
+          coverageNotes.set(row.symbol, note);
+          warnings.push(note);
+          incomplete.push(row);
+        }
+        const completeSymbols = new Set(complete.map(row => row.symbol));
+        const actionable = proposals.filter(row => completeSymbols.has(row.symbol));
+        const bySymbol = new Map(normalizedDecisions(proposals, research.map(row => row.symbol), []).map(row => [row.symbol, row]));
+        const observations = incomplete.map(row => {
+          const proposal = bySymbol.get(row.symbol);
+          const note = coverageNotes.get(row.symbol);
+          return {
+            symbol: row.symbol, action: "WATCH", target_weight: 0,
+            confidence: (proposal?.confidence ?? 0) * row.confidence_multiplier,
+            reason: [note, proposal?.reason].filter(Boolean).join(" ").slice(0, 1000),
+            evidence_ids: proposal?.evidence_ids ?? [],
+            buy_consensus:{votes:null,first_blocker:row.missing_roles.length ? "missing_coverage" : "missing_debate",
+              blockers:[row.missing_roles.length ? "missing_coverage" : "missing_debate"], missing_roles:row.missing_roles},
+          };
+        });
+        const recommendations = [...actionable, ...observations];
+        const plans = planStudy ? complete.map(row=>blindInput(row,facts[row.symbol],
+          debate.find(d=>d.symbol===row.symbol)?.plans ?? [],independent)) :
+          independent ? priceScenarios(research,entries,proposals,facts) : recommendations;
+        const draft = await runStage("portfolio_draft",cachedScripts?.portfolio_draft ?? PORTFOLIO_SCRIPT,{portfolio,mandate,recommendations:plans,holdingReview},1);
+        const risk = await runStage("risk_review",cachedScripts?.risk_review ?? RISK_SCRIPT,{draft:planStudy||independent?undefined:draft,portfolio,mandate,recommendations:plans,research:independent || planStudy ? [] : research,holdingReview,rounds:riskRounds},3*riskRounds+1);
+        const finalResult = await runStage("final_decision",cachedScripts?.final_decision ?? FINAL_SCRIPT,{risk:independent || opportunity ? undefined : planStudy ? riskLimits(risk) : risk,draftVotes:independent || planStudy ? undefined : draft.decisions,recommendations:plans,mandate,holdingReview,portfolio:independent || planStudy ? portfolio : undefined},1, value => {
+          // A missing response must not become an irreversible WATCH checkpoint.
+          // An explicit HOLD/WATCH or a round of evidence-only observations is valid.
+          const required = holdingsOnly ? new Set(positionSymbols) : completeSymbols;
+          if (required.size && !value.decisions.some(row => required.has(row?.symbol)
+              && ["BUY","SELL","HOLD","WATCH"].includes(row.action))) {
+            throw new Error(message("workflow.required.stage.roles.returned.incomplete.results") + "final_decision");
+          }
+        });
+        const english = runState.output_language === "en";
+        const reviewed = opportunity ? reviewOpportunities(complete.map(stock=>({stock,entries,mandate,english,
+          facts:facts[stock.symbol],
+          // Use the complete manager plan for enforcement, never the blind prompt projection.
+          plans:debate.find(d=>d.symbol===stock.symbol)?.plans ?? [],sides:debate.find(d=>d.symbol===stock.symbol)?.sides,
+          layers:[actionable,draft.decisions,risk.manager.decisions,finalResult.decisions]})),portfolio,runState.research_policy) :
+          planStudy ? complete.map(stock=>decidePlans({stock,
+          plans:plans.find(p=>p.symbol===stock.symbol).plans,entries,mandate,english,review:reviewDecisions,
+          layers:[actionable,draft.decisions,risk.manager.decisions,finalResult.decisions]})) :
+          reviewDecisions(finalResult?.decisions, complete, actionable, draft, risk, mandate, english, study);
+        const exits = reviewHoldings(positions, draft, risk, finalResult?.decisions, pctValue(mandate?.min_confidence,.60), english);
+        const decisions = [
+          ...exits.filter(row => row.action === "SELL"),
+          ...(entries && !planStudy ? reviewed.map(row => entryReview(row, entries[row.symbol], proposals.find(p => p.symbol === row.symbol), english, Boolean(scheduledReview && !readOnly), [draft.decisions,risk.manager.decisions,finalResult.decisions])) : reviewed),
+          ...observations, ...skipped, ...exits.filter(row => row.action !== "SELL"),
+        ];
+        if (independent) for (const [i,row] of decisions.entries()) {
+          if (entries?.[row.symbol]) decisions[i]=decisionDiagnostics(row,entries[row.symbol]);
+        }
+        const reviewedResult = {...finalResult, decisions,
+          ...(scheduledReview || study || planStudy ? {raw_final_votes:finalResult.decisions, policy_version:planStudy ? versionTag : study ? STUDY : runState.research_policy?.version} : {})};
+        // Keep the raw final vote intact until ready is durable. A retry must never
+        // take an already discounted probe as input and scale it a second time.
         // Persist the final decisions FIRST and enter ready_for_execution:
         // the engine canonicalizes the decisions, computes the decision
         // fingerprint and stores both. A later submission bound to this
         // cycle_id must carry exactly this content.
-        const readyPayload = await saveRunState(client, "/api/analysis/runs/update",{cycle_id:cycleId,stage:"final_decision",event:"execution_ready",decisions,warnings,result:compact(finalResult),...(researchBriefs ? {research_format:BRIEF_FORMAT} : {}),...(thinking ? {research_thinking:THINKING_POLICY} : {})});
+        const readyPayload = await saveRunState(client, "/api/analysis/runs/update",{cycle_id:cycleId,stage:"final_decision",event:"execution_ready",decisions,warnings,result:compact(reviewedResult),...(researchBriefs ? {research_format:BRIEF_FORMAT} : {}),...(thinking ? {research_thinking:THINKING_POLICY} : {})});
         checkCancellation(readyPayload);
+        try {
+          await client.post("/api/analysis/runs/archive", { cycle_id: cycleId, stages: { final_decision: reviewedResult } }, { timeoutMs: 120000 });
+        } catch { /* the report will still use the canonical run decisions */ }
         const readyRun = readyPayload?.analysis ?? {};
+        if (readOnly) return {...summarize(readyRun), decisions, warnings, execution:{status:"study_only"}, study:runState.research_study};
         let execution = {status:"not_submitted",reason_code:"RESEARCH_NOT_SUBMITTED",reason:message("research.notSubmitted")};
         if (submit) {
           // Autonomous scheduling: ready_for_execution + submit=true is the
@@ -921,7 +1384,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
         if (started) {
           const persisted = (await client.get("/api/analysis/run?cycle_id=" + encodeURIComponent(cycleId)).catch(() => null))?.analysis;
           if (["ready_for_execution", "completed", "cancelled"].includes(persisted?.status)) return {...summarize(persisted),done:true,resumed:true,warning:String(error?.message??error)};
-          await saveRunState(client, "/api/analysis/runs/fail",{cycle_id:cycleId,error:String(error?.message??error)}).catch(() => {});
+          await saveRunState(client, "/api/analysis/runs/fail", {cycle_id:cycleId,error:String(error?.message??error), ...(warnings.length ? {warnings} : {})}).catch(() => {});
         }
         throw error;
       } finally {

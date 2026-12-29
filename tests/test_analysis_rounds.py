@@ -46,6 +46,65 @@ def test_start_creates_run_and_spawns_one_worker(isolate):
     assert len(isolate["spawned"]) == 1
 
 
+@pytest.mark.parametrize("screened", [["00700", "09988"], []], ids=["with-candidates", "empty-shortlist"])
+def test_full_workflow_screens_before_starting_research(monkeypatch, tmp_path, screened):
+    from engine import dsh_bridge
+    from engine.screening import engine as screener, preview as screening_preview
+
+    monkeypatch.setenv("AI_TRADING_AUTOMATION_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(analysis_rounds, "_start_claimed_worker", analysis_rounds._worker)
+    payload = _payload(cycle_id="hk-full-workflow", market="hk", symbols=[], symbols_source="screening")
+    cycle_id = payload["cycle_id"]
+    calls = []
+
+    def old_screening(*args, **kwargs):
+        calls.append("cached shortlist")
+        return {"research_symbols": ["00005"]}
+
+    def fresh_screening(market):
+        calls.append(("screen", market))
+        run = analysis_runs.get(cycle_id)
+        assert run["current_stage"] == "screening"
+        assert run["symbols"] == []
+        assert run["screening"] is None
+        return {"research_symbols": screened, "audit": {"market": market}}
+
+    class ResearchRunner:
+        def __init__(self, *, app_dir):
+            assert app_dir == tmp_path
+
+        def run_analysis_round(self, market, **options):
+            calls.append(("research", market, options["symbols"]))
+            assert options["symbols_source"] == "screening"
+            assert options["submit"] is False
+            run = analysis_runs.get(options["cycle_id"])
+            assert run["symbols"] == screened
+            assert run["current_stage"] == "data_preparation"
+            checkpoint = run["checkpoints"]["screening"]
+            assert checkpoint["status"] == "completed"
+            assert checkpoint["result"] == {"market": market}
+            analysis_runs.finish({"cycle_id": options["cycle_id"]})
+            return {"status": "generated"}
+
+    monkeypatch.setattr(screener, "latest_screening", old_screening)
+    monkeypatch.setattr(screening_preview, "run_screening_preview", fresh_screening)
+    monkeypatch.setattr(dsh_bridge, "_resolve_app_dir", lambda: tmp_path)
+    monkeypatch.setattr(dsh_bridge, "DshBridgeRunner", ResearchRunner)
+
+    result = analysis_rounds.start(payload)
+    assert result["started"] is True
+    run = result["analysis"]
+    assert run["symbols"] == screened
+    if screened:
+        assert run["status"] == "completed"
+        assert calls == [("screen", "hk"), ("research", "hk", screened)]
+    else:
+        assert run["status"] == "failed"
+        assert run["stages"]["screening"]["status"] == "failed"
+        assert "Screening found no eligible securities" in run["error"]
+        assert calls == [("screen", "hk")]
+
+
 def test_duplicate_cycle_id_never_starts_a_second_round(isolate):
     analysis_rounds.start(_payload())
     # Simulate the worker having recorded a checkpoint (keeps the run fresh,
@@ -228,8 +287,17 @@ def test_web_submissions_are_forced_to_analysis_only(isolate):
     assert run["submit"] is False
 
 
-def test_http_round_endpoint_forces_analysis_only(monkeypatch):
+@pytest.mark.parametrize("selection, accepted", [
+    ({"symbols": ["688981"], "symbols_source": "user"}, True),
+    ({"symbols": [], "symbols_source": "screening"}, True),
+    ({"symbols_source": "screening"}, True),
+    ({"symbols": [], "symbols_source": "user"}, False),
+    ({"symbols": [], "symbols_source": "autonomous"}, False),
+    ({"symbols": "688981", "symbols_source": "screening"}, False),
+])
+def test_http_round_endpoint_only_allows_empty_for_screening(monkeypatch, selection, accepted):
     import json
+    import urllib.error
     import urllib.request
 
     from engine.api import server as server_module
@@ -251,18 +319,24 @@ def test_http_round_endpoint_forces_analysis_only(monkeypatch):
             data=json.dumps({
                 "cycle_id": "20260822-cn-user-0000001",
                 "market": "cn",
-                "symbols": ["688981"],
-                "symbols_source": "user",
                 "submit": True,
+                **selection,
             }).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=10) as response:
-            payload = json.loads(response.read().decode())
-        assert payload["ok"] is True
-        assert captured["payload"]["submit"] is False
-        assert captured["payload"]["symbols_source"] == "user"
+        if accepted:
+            with urllib.request.urlopen(req, timeout=10) as response:
+                assert json.load(response)["ok"] is True
+            assert captured["payload"]["submit"] is False
+            assert captured["payload"]["symbols_source"] == selection["symbols_source"]
+            assert captured["payload"]["symbols"] == selection.get("symbols", [])
+        else:
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(req, timeout=10)
+            assert exc.value.code == 400
+            exc.value.close()
+            assert not captured
     finally:
         httpd.shutdown()
         httpd.server_close()

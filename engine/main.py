@@ -23,11 +23,13 @@ import json
 import logging
 import os
 import shutil
+import signal
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 from engine.paths import runtime_dir
+from engine.server_mode import is_server_mode
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -69,7 +71,16 @@ def _ensure_data_layout(logger: logging.Logger) -> None:
             source = APP_ROOT / "config" / "config.yaml"
             if source.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target)
+                if is_server_mode():
+                    import yaml
+                    from engine.atomic_write import write_text_atomic
+
+                    config = yaml.safe_load(source.read_text(encoding="utf-8"))
+                    config["autonomous"]["operation_mode"] = "manual"
+                    config["schedule"]["auto_rounds_enabled"] = False
+                    write_text_atomic(target, yaml.safe_dump(config, allow_unicode=True, sort_keys=False))
+                else:
+                    shutil.copy2(source, target)
                 logger.info("Seeded data config.yaml from template")
         market_source = APP_ROOT / "config" / "market"
         market_target = market_config_dir()
@@ -79,6 +90,8 @@ def _ensure_data_layout(logger: logging.Logger) -> None:
                 if not (market_target / template.name).exists():
                     shutil.copy2(template, market_target / template.name)
     except Exception:
+        if is_server_mode():
+            raise
         logger.debug("Config template seeding skipped", exc_info=True)
 
 
@@ -123,11 +136,17 @@ def _print(value) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2, default=str))
 
 
+def _stop_service(_signum, _frame) -> None:
+    raise KeyboardInterrupt
+
+
 def main() -> None:
     _configure_stdio()
     args = _parser().parse_args()
     if args.config:
         os.environ["CONFIG_PATH"] = args.config
+    if is_server_mode() and args.command in {"serve", "run"}:
+        signal.signal(signal.SIGTERM, _stop_service)
     logger = _configure_logging()
 
     if args.command == "version":
@@ -257,10 +276,14 @@ def main() -> None:
         from engine.investment.command_bus import InvestmentCommandWorker
 
         command_worker = InvestmentCommandWorker().start()
-        scheduler = start(catch_up=True)
+        scheduler = None
         try:
             import time
 
+            scheduler = start(
+                catch_up=_env_bool("ATA_SCHEDULER_CATCH_UP_ON_STARTUP", True),
+                include_macro=_env_bool("ATA_SCHEDULER_RUN_MACRO", True),
+            )
             restart_request = runtime_dir() / "investment" / "restart_requested.json"
             while True:
                 time.sleep(1)
@@ -272,9 +295,11 @@ def main() -> None:
                     os.execv(sys.executable, [sys.executable, "-m", "engine.main", "run"])
         except KeyboardInterrupt:
             logger.info("Shutting down scheduler...")
-            scheduler.shutdown(wait=False)
+        finally:
+            if scheduler is not None and scheduler.running:
+                scheduler.shutdown(wait=False)
             command_worker.stop()
-            return
+        return
 
     if args.command == "migrate":
         from engine.migration import detect_sources, plan_migration, run_migration

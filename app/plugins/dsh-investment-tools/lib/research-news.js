@@ -38,6 +38,15 @@ function publicationDate(value) {
   return { published_at: day, publication_date_raw: raw, date_quality: "reported" };
 }
 
+// Only provider metadata can establish a date. Never promote a date from
+// generated prose, a URL, the local collection time or a relative page age.
+export function sourceDate(source) {
+  const values=[source.publishedAt,source.published_at,source.datePublished,source.published_time,
+    source.publish_time,source.publication_date,source.page_age].filter(v=>typeof v==="string" && v.trim());
+  const dates=values.map(publicationDate);
+  return dates.find(d=>d.published_at) ?? dates[0] ?? publicationDate(null);
+}
+
 export function normalizeNews(results, { symbol, market, now = Date.now(), lookbackDays = 14 } = {}) {
   const collectedAt = new Date(now).toISOString();
   const window = newsWindow(market, now, lookbackDays);
@@ -54,7 +63,7 @@ export function normalizeNews(results, { symbol, market, now = Date.now(), lookb
       const source = extra ? { ...original, model_summary: extra.model_summary, model_published_at: extra.model_published_at } : original;
       const canonical = canonicalNewsUrl(source.url);
       if (!canonical) { invalidSources++; continue; }
-      const published = publicationDate(source.publishedAt ?? source.published_at);
+      const published = sourceDate(source);
       if (published.published_at && published.published_at > until) { invalidSources++; continue; }
       const item = {
         article_id: "N-" + createHash("sha256").update(`${market}:${symbol}:${canonical}`).digest("hex").slice(0, 16),
@@ -144,7 +153,7 @@ export function normalizeReleasedNews(results, { symbol, market, now = Date.now(
     for (const source of result.sources ?? []) {
       const canonical = canonicalNewsUrl(source.url);
       if (!canonical) { invalidSources++; continue; }
-      const published = publicationDate(source.publishedAt ?? source.published_at);
+      const published = sourceDate(source);
       if (published.published_at && published.published_at > until) { invalidSources++; continue; }
       const item = {
         article_id: "N-" + createHash("sha256").update(`${market}:${symbol}:${canonical}`).digest("hex").slice(0, 16),

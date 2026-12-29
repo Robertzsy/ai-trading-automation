@@ -56,7 +56,8 @@ test("native search retains usage, citation excerpts and only enriches real retu
 test("search meters consumed usage even when malformed search output cannot be mapped", async () => {
   const rows = [], provider = new ResearchSearchProvider(() => ({ baseURL: "https://example.com", apiKey: "test", model: "test" }),
     { fetchImpl: async () => ({ ok: true, json: async () => ({ usage: { input_tokens: 2, output_tokens: 3 }, content: [] }) }), onUsage: row => rows.push(row) });
-  await assert.rejects(provider.search({ query: "test" }), /no result blocks/);
+  await assert.rejects(provider.search({ query: "test" }), error =>
+    /no result blocks/.test(error.message) && error.searchUsage.output_tokens === 3);
   assert.equal(rows[0].usage.output_tokens, 3); assert.equal(rows[0].error, "WEB_PROVIDER_ERROR");
 });
 
@@ -97,6 +98,16 @@ test("a token-truncated native answer retains complete articles without pretendi
   ] });
   assert.equal(result.sources[0].model_summary, 'a "quoted" fact');
   assert.equal(result.enrichment_status, "partial_model_reported"); assert.equal(result.truncated, true);
+});
+
+test("a relative page age or longer duplicate cannot mask an explicit publication date",()=>{
+  const hit={type:"web_search_result",url:"https://example.com/report",title:"Release",page_age:"1 day ago"};
+  const result=mapSearchResponse({content:[{type:"web_search_tool_result",content:[
+    {...hit,published_at:"2026-12-09"}, {...hit,snippet:"longer excerpt"},
+    {...hit,url:hit.url+"2",datePublished:"2026-12-10"},
+  ]}]});
+  assert.equal(result.sources[0].snippet,"longer excerpt");
+  assert.deepEqual(result.sources.map(x=>x.publishedAt),["2026-12-09","2026-12-10"]);
 });
 
 test("volume ratios have explicit, distinct MA5 and MA20 denominators", () => {
@@ -216,4 +227,30 @@ test("meter captures billed partial streams, titles and retries without persisti
   await assert.rejects(consume(callbacks.get("llm/stream")({ model: "test", provider: "test" }, async function* () { yield { type: "usage", usage: { inputTokens: 4, outputTokens: 6 } }; throw new Error("failed"); })), /failed/);
   await meter.flush(); assert.equal(posted.length, 2); assert.equal(posted[0].request.purpose, "session-title");
   assert.equal(posted[1].request.usage.output_tokens, 6); assert(!JSON.stringify(posted).includes("secret-prompt"));
+});
+
+test("meter identifies the provider's streamed 402 for the affected stage only", async () => {
+  const parent = { id: "parent", session: { id: "root" } };
+  const child = { id: "child", session: { id: "child-session" } };
+  const callbacks = new Map(), posted = [];
+  const ctx = {
+    get: () => ({ currentInitiator: () => child, get: () => child }),
+    on: (name, fn) => callbacks.set(name, fn),
+  };
+  const meter = installAnalysisMeter(ctx, { post: async (_url, payload) => posted.push(payload) });
+  meter.begin("first-cycle", parent);
+  meter.bind("first-cycle", "portfolio_draft", child.id, "portfolio-draft");
+  const stream = callbacks.get("llm/stream")({ provider: "test" }, async function* () {
+    yield { type: "finish", reason: {
+      kind: "error", failure: { code: "QUOTA", status: 402, message: "private provider details" },
+    } };
+  });
+  for await (const _chunk of stream) {}
+  await meter.flush();
+  assert.equal(posted[0].request.error, "provider_insufficient_balance");
+  assert.equal(meter.hasInsufficientBalance("first-cycle", "portfolio_draft"), true);
+  assert.equal(meter.hasInsufficientBalance("first-cycle", "risk_review"), false);
+  assert(!JSON.stringify(posted).includes("private provider details"));
+  meter.begin("first-cycle", parent);
+  assert.equal(meter.hasInsufficientBalance("first-cycle", "portfolio_draft"), false);
 });

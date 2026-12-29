@@ -1,0 +1,23 @@
+[Unit]
+Description=US paper position protection independent of research
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ai-trading-automation
+Group=ai-trading-automation
+WorkingDirectory=/opt/ai-trading-automation
+StateDirectory=ai-trading-automation
+StateDirectoryMode=0700
+Environment=ATA_SERVER_MODE=1 AI_TRADING_AUTOMATION_DATA_DIR=/var/lib/ai-trading-automation CONFIG_PATH=/var/lib/ai-trading-automation/config/config.yaml HOME=/var/lib/ai-trading-automation
+Environment=AI_TRADING_AUTOMATION_ROOT=/opt/ai-trading-automation AI_TRADING_AUTOMATION_APP_DIR=/opt/ai-trading-automation/app
+# The deployment installs the scheduler's Node search path in a local drop-in.
+ExecStartPre=/usr/bin/env node --version
+ExecStart=/opt/ai-trading-automation/.venv/bin/python -B -c "from engine.trading.protection import monitor; monitor()"
+TimeoutStartSec=200
+MemoryMax=320M
+UMask=0077
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true

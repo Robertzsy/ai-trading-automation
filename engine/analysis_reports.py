@@ -35,6 +35,7 @@ from engine.localization import message, current_language, render_in_run_languag
 import json
 import html
 import logging
+import math
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -136,7 +137,7 @@ def read_archived_stage(cycle_id: str, stage: str) -> Any:
     from engine.analysis_runs import _cycle_id
 
     cycle_id = _cycle_id(cycle_id)
-    if stage not in {"shared_research", "research_briefs", "base_research", "research_debate", "portfolio_draft", "risk_review", "final_decision"}:
+    if stage not in {"stock_progress", "shared_research", "research_briefs", "base_research", "research_debate", "portfolio_draft", "risk_review", "final_decision"}:
         raise ValueError("unknown research archive stage")
     target = _analysis_dir() / "archive" / _slug(cycle_id) / f"{stage}.json"
     try:
@@ -294,6 +295,288 @@ def _agent_section(run: Mapping[str, Any], number: int = 3) -> List[str]:
         )
     lines.append("")
     return lines
+
+
+def _blocker_labels():
+    names = {"missing_coverage":"基础缺项", "missing_debate":"辩论缺项", "pending_condition":"待确认",
+             "above_ceiling":"超过买入上限", "below_stop":"触及失效价", "quote_missing":"报价缺失",
+             "missing_or_duplicate_vote":"缺票或重复", "no_buy_votes":"无买入票", "veto":"明确否决",
+             "low_confidence":"置信度不足", "invalid_weight":"仓位无效", "risk_not_approved":"风险未批准",
+             "insufficient_votes":"票数不足", "non_executable":"仅供参考或强制分配", "conditional_buy":"附条件买入",
+             "no_plan":"无可核实方案", "plan_mismatch":"方案不一致", "nonpositive_forecast":"预期收益非正或无效",
+             "unverified_evidence":"证据未核实", "invalid_reward_risk":"价格或收益风险比不合格",
+             "incomplete_plan":"缺价格计划", "invalid_ballot":"意见未通过", "event_date":"日期矛盾",
+             "breakout_unconfirmed":"收盘或量能未确认", "net_reward_risk":"计入滑点后不足 1.5 倍",
+             "not_ready":"等待确认","not_executable":"现价不可执行","risk_permission":"风控许可或额度不合格",
+             "portfolio_limits":"组合额度不足或已持仓","opportunity_score":"未满足正常或试探档要求","missing_evidence":"证据缺失",
+             "evidence_quality":"证据质量不足","unverified_stop":"止损距离不合格","invalid_trigger":"触发价不合格"}
+    for role, title in (("trader","交易员"),("draft","组合"),("risk","风控"),("final","最终经理")):
+        for suffix, text in (("pending","待确认"),("blocked","整股受限"),("veto","否决"),
+                             ("not_ready","未确认"),("limits","额度不合格"),("invalid","票据无效")):
+            names[role+"_"+suffix]=title+text
+    return names
+
+
+def _study_section(run, english):
+    if not run.get("close_trial") and not (run.get("research_policy") or {}).get("plan_version"):
+        return []
+    from engine.research_evaluation import _phase
+    from engine.research_trial import ARMS
+    from engine.paths import runtime_dir
+    base = {row["symbol"]:row.get("analyses",[]) for row in _phase(run,"base_research",[])}
+    decisions = {row["symbol"]:row for row in run.get("decisions") or []}
+    labels = {} if english else _blocker_labels()
+    lines = ["### " + ("Direction and entry alternatives" if english else "方向和入场方案"), ""]
+    for symbol, decision in decisions.items():
+        if decision.get("screening"):
+            label = "Skipped before model review" if english else "初筛未通过，未调用研究模型"
+            lines.append(f"- **{_safe(symbol)}** · {label} · {_safe(decision['screening'].get('reason'))}")
+    for row in _phase(run,"research_debate",[]):
+        s = row.get("symbol")
+        manager, trader = row.get("manager") or {}, row.get("trader") or {}
+        decision = decisions.get(s,{})
+        entry = (decision.get("entry_review") or {}).get("price")
+        if "plans" in row:
+            label = "No qualified hypothesis" if english else "没有可核实的候选方案"
+            verdict = _safe(manager.get("verdict"), 380)
+            lines.append(f"**{_safe(s)}** · {_safe(decision.get('action'))} · {verdict or label}")
+            facts = decision.get("fact_check") or {}
+            if facts.get("averages"):
+                comparisons = []
+                for name, record in facts["averages"].items():
+                    op = {"below":"<", "above":">", "equal":"="}.get(record.get("relation"), "?")
+                    comparisons.append(f"{_safe(facts['price'])} {op} {_safe(name.upper())} {_safe(record.get('price'))}")
+                lines.append("- " + ("Price check" if english else "程序核算现价") + " · " + " / ".join(comparisons))
+            if facts.get("conflicts"):
+                text = "Contradictory comparisons, see calculated values above" if english else "以下文字与行情冲突，价格关系以程序核算为准"
+                lines.append("- " + text + " · " + _safe(", ".join(facts["conflicts"])))
+            if facts.get("excluded"):
+                lines.append("- " + ("Conflicting fields excluded" if english else "已排除冲突数据") + " · " + _safe(", ".join(facts["excluded"])))
+            news = facts.get("news")
+            if news:
+                text = "News · dated / total · full texts verified" if english else "新闻 · 有日期 / 总条数 · 已核实全文"
+                lines.append(f"- {text} · {news.get('dated','—')}/{news.get('total','—')} · {news.get('verified','—')}")
+            financials = facts.get("financials")
+            if financials:
+                text = "Disclosed reports" if english else "已披露财报"
+                flags = ["Fallback source" if english else "备用数据源"] if financials.get("degraded") else []
+                flags.extend(_safe(gap) for gap in financials.get("gaps") or [])
+                lines.append(" · ".join([f"- {text} {_safe(financials.get('reports'))}", *flags]))
+            if not row["plans"]:
+                lines.append(label)
+            checks = {p["plan_id"]:p for p in decision.get("plan_reviews", [])}
+            for p in row["plans"]:
+                key = p["plan_id"]
+                count = (checks.get(key, {}).get("consensus") or {}).get("votes", "—")
+                title = key if english else {"repair":"短线修复","trend":"趋势反转"}.get(key,key)
+                target, stop, net, cap = (_safe(p.get(k)) or "—" for k in
+                                          ("upside_target","downside_stop","net_reward_risk","fill_ceiling"))
+                if p.get("needs_new_plan"):
+                    cap = "—"
+                details = (f"Target {target} · Stop {stop} · Net R {net} · Theoretical fill ceiling {cap}" if english else
+                           f"目标 {target} · 失效位 {stop} · 净收益风险比 {net} · 理论成交上限 {cap}")
+                if decision.get("action")=="BUY" and decision.get("plan_id")==key and not p.get("needs_new_plan"):
+                    verified = _safe(decision.get("max_buy_price")) or "—"
+                    details += (" · Reviewed fill limit " if english else " · 复核后最高成交价 ") + verified
+                lines.append(f"- **{_safe(title)}** · {count}/4 · {details}")
+                card = checks.get(key, {})
+                conflict = card.get("recheck_conflict")
+                if isinstance(conflict, Mapping) and card.get("needs_new_plan"):
+                    detail = "Required level exceeds quote ceiling" if english else "必要确认价超过报价上限"
+                    lines.append(f"  - {detail} · {_safe(conflict.get('ref'))} {_safe(conflict.get('price'))} > {_safe(conflict.get('net_ceiling'))}")
+                if card.get("opportunity_score") is not None:
+                    consensus = card.get("consensus") or {}
+                    fields = ("Opportunity","Evidence","Risk permission","Blockers") if english else (
+                        "机会分","证据质量","风控许可","拦截原因")
+                    quality = card.get("evidence_quality")
+                    permission = consensus.get("permission") or "—"
+                    if not english:
+                        permission = {"allow_normal":"允许正常仓位","allow_probe":"仅允许试探",
+                                      "pending":"待确认","deny":"否决","missing":"缺失"}.get(permission, permission)
+                    reasons = (labels.get(code,code) for code in consensus.get("blockers") or [])
+                    values = [card["opportunity_score"],f"{quality:.0%}" if type(quality) in (int,float) else "—",
+                              permission, ", ".join(reasons) or "—"]
+                    lines.append("  - " + " · ".join(f"{k} {_safe(v)}" for k,v in zip(fields,values)))
+                    if consensus.get("probe_min") is not None:
+                        text = "Score thresholds for probe / normal" if english else "试探 / 正常仓位分数门槛"
+                        lines.append(f"  - {text} · {_safe(consensus['probe_min'])} / {_safe(consensus.get('normal_min'))}")
+                    if consensus.get("sizing") and decision.get("plan_id")==key:
+                        size = consensus["sizing"]
+                        label = size if english else {"normal":"正常仓位","probe":"小仓试探","blocked":"未放行"}.get(size,size)
+                        weight = decision.get("target_weight")
+                        pct = f"{weight:.2%}" if type(weight) in (int,float) else "—"
+                        lines.append("  - " + ("Decision" if english else "程序裁决") + " · " + _safe(label) + " · " + pct)
+                for key in ("target_basis","stop_basis","prerequisite"):
+                    if p.get(key):
+                        lines.append("  - " + _safe(p[key], 260))
+                if p.get("watch_trigger"):
+                    text = "Review only" if english else "到价复核"
+                    note = ""
+                    if p.get("needs_new_plan"):
+                        note = " · Rebuild plan, no executable price" if english else " · 原方案不可执行，仅提醒重新研究"
+                        if p.get("net_ceiling") is not None:
+                            note += (" · Previous quote ceiling " if english else " · 原最高报价 ") + _safe(p["net_ceiling"])
+                    expiry = p.get("watch_expiry_days")
+                    direction = p.get("watch_direction")
+                    if not english:
+                        direction = {"above":"向上","below":"向下"}.get(direction,"")
+                    term = (f"{expiry} sessions" if english else f"{expiry} 个交易日") if expiry else "—"
+                    lines.append(f"  - {text} {_safe(p['watch_trigger'])} · {_safe(direction)} · {_safe(term)} · R {_safe(p.get('trigger_net_reward_risk')) or '—'}{note}")
+            lines.append("")
+            continue
+        cap,stop,target = (trader.get(k) for k in ("max_buy_price","downside_stop","upside_target"))
+        def ratio(price):
+            if all(type(n) in (int,float) for n in (target,price,stop)) and 0<stop<price<target:
+                return f"{(target-price)/(price-stop):.2f}"
+            return "—"
+        good = sum(a.get("stance")=="bullish" for a in base.get(s,[]))
+        direction = _safe(manager.get("direction")) or "—"
+        if english:
+            lines.append(f"**{_safe(s)}** · Bullish base views {good}/4 · Direction {direction} · Trader {_safe(trader.get('action'))}")
+            lines.append(f"- Snapshot {_safe(entry) or '—'} · Reward/risk {ratio(entry)} · Limit {_safe(cap) or '—'} · Reward/risk {ratio(cap)}")
+        else:
+            direction = {"bullish":"偏多","bearish":"偏空","neutral":"中性"}.get(direction,"未分列")
+            lines.append(f"**{_safe(s)}** · 基础看多 {good}/4 · 方向 {direction} · 交易员 {_safe(trader.get('action'))}")
+            lines.append(f"- 快照价 {_safe(entry) or '—'} · 毛收益风险比 {ratio(entry)} · 入场上限 {_safe(cap) or '—'} · 上限处毛收益风险比 {ratio(cap)}")
+        for key,label in (("normal","正常参与"),("probe","试探"),("wait","等待"),("pass","放弃")):
+            text = (trader.get("alternatives") or {}).get(key)
+            if text:
+                lines.append(f"- **{key if english else label}**　{_safe(text,320)}")
+        lines.append("")
+    if not run.get("close_trial"):
+        return lines
+    try:
+        import json
+        summary = json.loads((runtime_dir()/"validation"/"close-study.json").read_text(encoding="utf-8"))
+        if summary["first_day"] == run["close_trial"]["start"]:
+            lines.append("### " + ("Previous validation" if english else "上次验证进度") + " · " + summary["as_of"][:10])
+            for arm in ARMS:
+                stats = summary["arms"][arm]
+                label = "completed rounds / mature 20-day samples" if english else "已完成轮次 / 已到期且有报价的 20 日样本"
+                lines.append(f"- {arm} · {label}　{stats['completed']} / {stats['horizons']['20']['observed']}")
+                outcome = summary["price_paths"][arm]["20"]
+                if outcome["observed"] and outcome.get("wait_minus_now") is not None:
+                    title = "Wait vs immediate, price only" if english else "按价等待相对立即参与的差额，仅比较报价"
+                    lines.append(f"  - {title}　{outcome['wait_minus_now']:+.2%} · n={outcome.get('comparable',outcome['observed'])}")
+            for version, stats in summary.get("protocols", {}).items():
+                checks = stats.get("plan_checks", {})
+                if "complete_ballots" not in checks:
+                    continue
+                label = "Complete ballots / plans" if english else "四层表决完整的方案数 / 方案总数"
+                usage = "Tokens per symbol" if english else "每股平均 token"
+                unit = f"{stats['unit']:,.0f}" if stats.get("unit") else "—"
+                lines.append(f"- {_safe(version)} · {label} {checks['complete_ballots']}/{checks['assessed']} · {usage} {unit}")
+                for horizon, groups in stats.get("calibration", {}).items():
+                    group = groups.get("all", {})
+                    if not group.get("observed"):
+                        continue
+                    label = "Sessions · immediate / cash / price-only wait minus immediate" if english else "交易日 · 立即参与 / 放弃 / 仅按价格等待相对立即参与"
+                    delta = group.get("price_only_delta")
+                    diff = f"{delta:+.2%}" if delta is not None else "—"
+                    lines.append(f"  - {horizon} {label}　{group['immediate']:+.2%} / 0% / {diff} "
+                                 f"· n={group['observed']} · {'paired' if english else '可配对'}={group['price_only_n']}")
+            ranking = summary["ranking"]["20"]["opportunity-v1"]
+            if ranking["matched_rounds"]:
+                title = "New vs original ranking" if english else "新排名相对原排名的 20 日表现"
+                lines.append(f"- {title}　{ranking['minus_v4']:+.2%} · n={ranking['matched_rounds']}")
+            books = summary["cumulative_books"].get("comparison") or {}
+            if books.get("comparable"):
+                title = "Three or four vs four votes, simulated equity" if english else "三票试探加四票相对仅四票的对照净值差"
+                lines.append(f"- {title}　USD {books['equity_difference']:+,.2f}")
+            if not summary["enough_for_first_review"]:
+                lines.append("Insufficient data for an economic conclusion." if english else "样本或运行条件尚不足以判断改版效果。")
+            lines.append("")
+    except (OSError,ValueError,KeyError,TypeError):
+        pass
+    return lines
+
+
+def _price_scenarios(row, english):
+    """Report computed scenarios after the vote. Never treat them as forecasts or fills."""
+    review = row.get("entry_review") or {}
+    scenario = review.get("stop_scenario")
+    if not isinstance(scenario, Mapping) or row.get("action") not in ("BUY", "WATCH"):
+        return []
+    def number(key):
+        value = scenario.get(key)
+        return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+    if not all(number(k) for k in ("quote", "stop", "net_loss_pct", "net_gain_pct")):
+        return []
+    if (scenario["quote"] != review.get("price") or scenario["stop"] != row.get("downside_stop")
+            or not number("target") or scenario["target"] != row.get("upside_target")):
+        return []
+    label = "Price scenarios with slippage, not forecasts" if english else "价格情景（含双边滑点，不代表预测）"
+    text = (f"- {_safe(row['symbol'])} · {label} · "
+            f"{scenario['quote']:g} → {scenario['stop']:g} (−{scenario['net_loss_pct']:.2f}%)"
+            f" / {scenario['quote']:g} → {_safe(row.get('upside_target'))} (+{scenario['net_gain_pct']:.2f}%)")
+    if (row["action"] == "BUY" and number("weight") and scenario["weight"] == row.get("target_weight")
+            and number("net_account_loss_pct")):
+        label = "Account loss at stop, target weight" if english else "按目标仓位估算触及止损时的账户损失"
+        text += f" · {label} {scenario['weight']:.2%} × {scenario['net_loss_pct']:.4f}% ≈ {scenario['net_account_loss_pct']:.4f}%"
+    return [text]
+
+
+def ballot_section(run):
+    """Describe the proposal separately from approved size and actual fills."""
+    english = current_language() == "en"
+    policy = run.get("research_policy") or {}
+    rows = [d for d in run.get("decisions") or [] if isinstance(d, Mapping) and d.get("buy_consensus")]
+    if not rows and not policy:
+        return []
+    lines = ["## " + ("Entry review" if english else "入场复核"), ""]
+    if run.get("research_study"):
+        lines.extend(["**Read-only study. Orders disabled.**" if english else "**对照研究，禁止提交订单。**", ""])
+        if (run.get("research_policy") or {}).get("plan_version"):
+            from engine.research_trial import protocol
+            lines.extend([_safe(protocol(run)), ""])
+        lines.extend(_study_section(run,english))
+    if policy:
+        preset, actual = policy["preset"], policy["limits"]
+        lines.extend([f"{_safe(policy['profile'])} · {_safe(policy['source'])} · {_safe(run.get('research_study') or policy['version'])}", "",
+                      "| Limit | Preset | Effective |" if english else "| 限制 | 预设 | 本轮生效 |", "|---|---:|---:|"])
+        for k, name in (("max_order_value_pct", "单笔上限 %"), ("max_position_pct", "单股上限 %"),
+                        ("max_total_position_pct", "总仓上限 %"), ("single_stock_max_pct", "市场单股上限 %"), ("min_confidence", "执行最低置信度"),
+                        ("min_cash_reserve_pct", "现金下限 %")):
+            lines.append(f"| {k if english else name} | {_safe(preset.get(k)) or '—'} | {_safe(actual.get(k)) or '—'} |")
+        lines.append("")
+    screen = (((run.get("checkpoints") or {}).get("screening") or {}).get("result") or {})
+    health = screen.get("quote_health") or {}
+    if health:
+        label = "Validated quotes / snapshots" if english else "行情校验通过数 / 预取复核通过数"
+        lines.extend([f"{label} · {health.get('valid')}/{health.get('requested')} · "
+                      f"{health.get('snapshot_valid')}/{health.get('snapshot_requested')} · {_safe(screen.get('status'))}", ""])
+    for d in run.get("decisions") or []:
+        h = d.get("holding_review") or {}
+        if h.get("disposition"):
+            name = h["disposition"]
+            text = name if english else {"reduce":"减仓","hold":"保留","exit":"清仓"}.get(name,name)
+            lines.append(f"- {_safe(d.get('symbol'))} · {_safe(text)} · {_safe(d.get('reason'))}")
+    if not rows:
+        return lines
+    lines.extend(["| Symbol | Trader / Draft / Risk / Final | BUY | Research weight | Blockers |" if english else
+                  "| 标的 | 交易员 / 组合 / 风险 / 最终 | 买入票 | 复核目标仓位 | 阻挡原因（首项在前） |",
+                  "|---|---|---:|---:|---|"])
+    names = _blocker_labels()
+    for row in rows:
+        c = row["buy_consensus"]
+        votes = f"{c['votes']}/4" if c.get("votes") is not None else "—"
+        actions = " / ".join(_safe(c.get("actions", {}).get(key)) or "—" for key in ("trader","draft","risk","final"))
+        reasons = ", ".join(_safe(k if english else names.get(k,k)) for k in c.get("blockers", []))
+        weight = f"{row['target_weight']:.2%}" if row.get("action") == "BUY" else "—"
+        symbol = _safe(row["symbol"])
+        if row.get("plan_id"):
+            symbol += " · " + _safe(row["plan_id"])
+        lines.append(f"| {symbol} | {actions} | {votes} | {weight} | {reasons or '—'} |")
+    details = []
+    for row in rows:
+        review = row.get("entry_review") or {}
+        if review.get("net_ceiling") is not None:
+            label = "Net R / price ceiling at 1.5R" if english else "现价净收益风险比 / 1.5 倍对应最高参考价"
+            details.append(f"- {_safe(row['symbol'])} · {label} · {_safe(review.get('net_reward_risk')) or '—'} / "
+                           f"{_safe(review.get('net_ceiling'))}")
+        details.extend(_price_scenarios(row, english))
+    return lines + [""] + details + ([""] if details else [])
 
 
 def _decision_section(run: Mapping[str, Any], number: int = 4) -> List[str]:
@@ -664,6 +947,7 @@ def render_round_report(
         _goal_section(goal, goal_history, 1),
         _context_section(run),
         _decision_section(run, 4),
+        ballot_section(run),
         _memory_section(run),
         _stage_section(run, 2),
         _agent_section(run, 3),
@@ -674,10 +958,10 @@ def render_round_report(
             continue
         # Re-number to the next contiguous slot (each builder emits a
         # "## <n>、标题" heading; only the numeral is rewritten here).
-        block = [re.sub(r"^##\s+(?:\S+?、|[0-9]+\. ?)", f"## {_cn(number)}" + (". " if current_language() == "en" else "、"), block[0]), *block[1:]]
+        block = [re.sub(r"^##\s+(?:\S+?、|[0-9]+\. ?)?", f"## {_cn(number)}" + (". " if current_language() == "en" else "、"), block[0]), *block[1:]]
         body.extend(block)
         number += 1
-    body.extend([
+    body.extend([] if run.get("research_study") else [
         f"## {_cn(number)}{message('report.this.report.executed.no.trades')}", "",
         message('report.this.is.an.analysis.round.submit.false.it.does.not.change.accounts.to.execu'),
         f"{message('report.submit.the.same.cycle.id')}{_safe(run.get('cycle_id'), 120)}{message('report.the.engine.verifies.decision.fingerprints.and.hard.risk.limits')}",
@@ -818,6 +1102,25 @@ def _within(directory: Path, candidate: Path) -> bool:
     return resolved == root or root in resolved.parents
 
 
+def _scheduled_report_file(cycle_id: str) -> str:
+    """Resolve the scheduler's date/market/label filename for a saved round."""
+    match = re.fullmatch(r"([0-9]{8})T([0-9]{4})-(cn|hk|us|etf)-(close|[0-9]{4})", cycle_id)
+    if match is None:
+        return ""
+    day, clock, market, label = match.groups()
+    if label not in {clock, "close"}:
+        return ""
+
+    from engine import analysis_runs
+
+    run = analysis_runs.get(cycle_id)
+    if not run or run.get("cycle_id") != cycle_id or run.get("market") != market or run.get("label") != label:
+        return ""
+    if run.get("status") not in {"ready_for_execution", "completed", "failed", "cancelled"}:
+        return ""
+    return f"{day}-{market}-{label}.md"
+
+
 def read_report_content(*, cycle_id: str = "", file: str = "") -> Dict[str, Any]:
     """Read one report body by cycle id or by file name.
 
@@ -827,11 +1130,11 @@ def read_report_content(*, cycle_id: str = "", file: str = "") -> Dict[str, Any]
     """
     directory = _reports_dir()
     if cycle_id:
-        rows = read_index(limit=200)
-        match = next((row for row in rows if str(row.get("cycle_id")) == str(cycle_id)), None)
-        if match is None:
-            raise KeyError(f"report not found for cycle_id: {cycle_id}")
-        file = str(match.get("report_file") or "")
+        match = next(
+            (row for row in _read_index() if isinstance(row, Mapping) and row.get("cycle_id") == cycle_id),
+            {},
+        )
+        file = str(match.get("report_file") or "") or _scheduled_report_file(cycle_id)
         if not file:
             raise KeyError(f"report not found for cycle_id: {cycle_id}")
     name = str(file or "").strip()

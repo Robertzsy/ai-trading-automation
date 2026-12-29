@@ -11,8 +11,11 @@ import json
 import logging
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from hmac import compare_digest
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlsplit
+
+from engine.server_mode import is_server_mode
 
 logger = logging.getLogger("ai-trading-automation.api")
 
@@ -131,9 +134,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _authorized(self) -> bool:
         token = _api_token()
         if not token:
-            return True  # plain loopback dev mode
+            return not is_server_mode()  # plain loopback dev mode
         supplied = self.headers.get("X-ATA-Token") or self.headers.get("X-IA-Token") or ""
-        return supplied == token
+        return compare_digest(supplied.encode("utf-8"), token.encode("utf-8"))
 
     def log_message(self, fmt: str, *args: Any) -> None:
         logger.debug("%s %s", self.address_string(), fmt % args)
@@ -143,6 +146,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, {"ok": False, "error": "invalid access token"})
             return
         path = urlsplit(self.path).path
+        if is_server_mode() and path.startswith("/api/credentials/"):
+            self._send(403, {"ok": False, "error": "Credentials are managed by the server administrator"})
+            return
         try:
             self._route_get(path)
         except Exception as exc:  # noqa: BLE001 - the caller needs the message
@@ -177,14 +183,15 @@ class _Handler(BaseHTTPRequestHandler):
 
             self._send(200, {"ok": True, "market": market, **account.account(market)})
             return
-        if path == "/api/market/snapshot":
+        if path in {"/api/market/realtime", "/api/market/snapshot"}:
             symbol = _query(self).get("symbol", "").strip()
             if not symbol:
                 self._send(400, {"ok": False, "error": "missing symbol"})
                 return
             from engine.data import fetcher
 
-            self._send(200, {"ok": True, "symbol": symbol, **fetcher.snapshot(symbol)})
+            data = fetcher.realtime(symbol) if path.endswith("/realtime") else fetcher.snapshot(symbol)
+            self._send(200, {"ok": True, "symbol": symbol, **data})
             return
         if path == "/api/market/history":
             values = _query(self)
@@ -406,15 +413,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True, "market": market or None, "report": _latest_report(market) if market else None})
             return
         if path == "/api/macro/latest":
-            from engine.macro import DATA_ROOT, latest_dates, report_path
+            from engine.macro import latest_brief
 
-            dates = latest_dates(DATA_ROOT)
-            if not dates:
-                self._send(200, {"ok": True, "macro": None})
-                return
-            macro_path = report_path(dates[0], DATA_ROOT)
-            content = macro_path.read_text(encoding="utf-8")[:20000] if macro_path.exists() else ""
-            self._send(200, {"ok": True, "date": dates[0], "file": str(macro_path), "content": content})
+            self._send(200, {"ok": True, **(latest_brief() or {"macro": None})})
             return
         if path == "/api/mandate":
             from engine.investment.mandate import get_mandate
@@ -436,7 +437,7 @@ class _Handler(BaseHTTPRequestHandler):
                 limit = int(values.get("limit", "20"))
             except ValueError:
                 limit = 20
-            self._send(200, {"ok": True, "runs": list_runs(market=market, limit=limit)})
+            self._send(200, {"ok": True, "runs": list_runs(market=market, limit=limit, summary=values.get("view") == "summary")})
             return
         if path == "/api/analysis/evidence":
             from engine.analysis_reports import read_archived_stage
@@ -529,6 +530,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, {"ok": False, "error": "invalid access token"})
             return
         path = urlsplit(self.path).path
+        if is_server_mode() and path.startswith("/api/credentials/"):
+            _drain_body(self)
+            self._send(403, {"ok": False, "error": "Credentials are managed by the server administrator"})
+            return
         from engine.api import desk_routes
 
         if desk_routes.handle_post(self, path):
@@ -611,12 +616,15 @@ class _Handler(BaseHTTPRequestHandler):
                 # for the user's later explicit, approved submission.
                 payload = dict(payload)
                 payload["submit"] = False
-                # The two-block boundary is enforced here too: the manual
-                # entry requires an explicit standardized symbol list.
-                symbols = payload.get("symbols")
-                if not isinstance(symbols, list) or len(symbols) == 0:
+                # An empty screening request runs screening in the round worker.
+                symbols_source = str(payload.get("symbols_source") or "").strip().lower()
+                symbols = payload.get("symbols", [])
+                if not isinstance(symbols, list):
+                    raise ValueError("symbols 必须是数组")
+                if not symbols and symbols_source != "screening":
                     self._send(400, {"ok": False, "error": "手动分析必须提供 symbols：请先运行选股得到标准化候选列表（或直接传入用户点名的股票）"})
                     return
+                payload["symbols"] = symbols
                 self._send(200, analysis_rounds.start(payload))
             except (KeyError, ValueError) as exc:
                 self._send(400, {"ok": False, "error": str(exc)[:800], "error_code":getattr(exc,"code","CONFIG_UPDATE_FAILED"), "error_params":getattr(exc,"params",{})})
@@ -790,6 +798,8 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def serve(*, host: str = "127.0.0.1", port: int = 8790) -> None:
+    if is_server_mode() and (host != "127.0.0.1" or not _api_token()):
+        raise RuntimeError("The Linux engine requires a loopback address and an access token")
     logger.info("Starting engine command API on %s:%s", host, port)
     server = ThreadingHTTPServer((host, port), _Handler)
     from engine.api import desk_routes

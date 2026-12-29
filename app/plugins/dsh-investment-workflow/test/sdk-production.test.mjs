@@ -72,6 +72,7 @@ function durableRun() {
       if (path.startsWith("/api/analysis/run?")) return { analysis: structuredClone(state) };
       if (path.startsWith("/api/analysis/evidence?")) return { evidence: structuredClone(archives[new URLSearchParams(path.split("?")[1]).get("stage")]) };
       if (path.startsWith("/api/research/plan?")) return { found: false };
+      if (state.scheduled_slot && /^\/api\/(market|research)\//.test(path)) return {ok:true,data:[]};
       assert.fail("Unexpected offline engine GET: " + path);
     },
     async post(path, body) {
@@ -84,7 +85,7 @@ function durableRun() {
       }
       if (body.event === "execution_ready") { state.status = "ready_for_execution"; state.decisions = structuredClone(body.decisions); }
       if (path.endsWith("/fail") && state.status !== "cancelled") { state.status = "failed"; state.error = body.error; }
-      return { analysis: structuredClone(state) };
+      return { analysis: structuredClone(state), archive_dir:"fixture" };
     },
     async issue() { assert.fail("Offline analysis must never submit orders or start screening"); },
   };
@@ -93,6 +94,7 @@ function durableRun() {
 
 async function harness(durable, { failStage, holdResults = false } = {}) {
   const { options, maxConcurrentAgents } = await productionConfig();
+  if (durable.state.scheduled_slot) Object.assign(options,{deduplicateResearch:false,sharedResearch:true});
   const ctx = new Context(), entrypoints = new Map();
   const stats = { active: 0, peak: 0, materialized: 0, disposed: 0, gated: 0, childReads: 0, upstream: {}, prompts: [], waiters: [] };
   let inject = Boolean(failStage);
@@ -120,7 +122,12 @@ async function harness(durable, { failStage, holdResults = false } = {}) {
       ctx.agents.announce(child);
       const prompt = request.prompt.map(block => block.text ?? "").join(" ");
       stats.prompts.push({ stage, prompt });
-      assert.match(prompt, /<shared_evidence>/, "the released cached script must actually run");
+      if (["plans-v3","opportunity-v4"].includes(durable.state.research_policy?.plan_version) && stage !== "base_research") {
+        assert.match(prompt, /"market_facts"/);
+        assert.doesNotMatch(prompt, /"plan_votes"|"draft_votes"|"recommendations"/);
+      } else {
+        assert.match(prompt, /<shared_evidence>/, "the released cached script must actually run");
+      }
       assert.match(prompt, /OUTPUT LANGUAGE CONTRACT: Write all generated prose fields/);
       const symbol = prompt.match(/OFFLINE\d{2}/)?.[0] ?? targets[0];
       const controller = new AbortController();
@@ -131,14 +138,16 @@ async function harness(durable, { failStage, holdResults = false } = {}) {
           // run before this synthetic model is permitted to return an answer.
           await ctx.waterfall(scopeTarget(child, child), "agent/pre-step", { agent: child, signal: childSignal, turn: 1, step: 1, messages: [] }, async () => ({ kind: "enter", messages: [] }));
           stats.gated++;
-          if (stage === "base_research") {
+          if (stage === "base_research" && !durable.state.scheduled_slot) {
             const read = await ctx.tools.execute({ callId: "snapshot-" + id, agent: child, name: "investment_market_snapshot", arguments: { symbol }, signal: childSignal });
             assert.equal(read.isError, false, JSON.stringify(read));
             assert.equal(read.value.symbol, symbol);
             stats.childReads++;
           }
           await sleep(holdResults ? 30000 : 2, undefined, { signal: childSignal });
-          return { stopReason: "completed", output: [], structured: output(request.outputSchema, "", symbol) };
+          const structured = output(request.outputSchema, "", symbol);
+          if (stage === "base_research") structured.role = prompt.match(/role 字段必须为 (\w+_analyst)/)?.[1];
+          return { stopReason: "completed", output: [], structured:durable.respond?.(stage,structured,symbol,prompt)??structured };
         } catch (error) {
           if (childSignal.aborted) return { stopReason: "cancelled", output: [] };
           throw error;
@@ -176,7 +185,7 @@ async function harness(durable, { failStage, holdResults = false } = {}) {
     parent.ctx = createScope(ctx, parent).ctx; ctx.agents.enter(parent); ctx.agents.announce(parent);
     return {
       stats, maxConcurrentAgents,
-      run() { return entrypoints.get("investment_analysis_workflow")({ market: "us", symbols: targets, cycle_id: durable.state.cycle_id, submit: false }, { agent: parent }); },
+      run(symbols=targets) { return entrypoints.get("investment_analysis_workflow")({ market: "us", symbols, cycle_id: durable.state.cycle_id, submit: false }, { agent: parent }); },
       async waitForChildren(count) {
         let timeout;
         try {
@@ -267,4 +276,137 @@ test("production cancellation stops queued roles, cleans children and preserves 
     assert.equal(retry.stats.materialized, 0);
     assertReleased(retry);
   } finally { await retry.dispose(); }
+}));
+
+test("server: real PTC subprocesses bound concurrent agents and save each stock", {timeout:60000}, () => autonomous(async()=>{
+  const durable=durableRun(), symbols=targets.slice(0,4);
+  durable.state.scheduled_slot=true;
+  durable.state.checkpoints.screening={result:{selection_version:4,research_symbols:symbols}};
+  const previous=process.env.ATA_SERVER_MODE;
+  process.env.ATA_SERVER_MODE="1";
+  try {
+    const runtime=await harness(durable);
+    try {
+      const result=await runtime.run(symbols);
+      assert.equal(result.status,"ready_for_execution");
+      assert.equal(result.execution.status,"not_submitted");
+      assert.deepEqual(Object.keys(durable.archives.stock_progress.debates),symbols);
+      assert.equal(runtime.stats.materialized,38);
+      assert.ok(runtime.stats.peak<=2);
+      assertReleased(runtime);
+    } finally { await runtime.dispose(); }
+  } finally {
+    if (previous===undefined) delete process.env.ATA_SERVER_MODE;
+    else process.env.ATA_SERVER_MODE=previous;
+  }
+}));
+
+test("server: v4 rejects missing history before model calls and archives an isolated paper result",{timeout:60000},()=>autonomous(async()=>{
+  const durable=durableRun(), symbols=targets.slice(0,2);
+  Object.assign(durable.state,{scheduled_slot:true,label:"close",close_trial:{arm:"roles-v2"},
+    research_study:"roles-v2",research_policy:{plan_version:"opportunity-v4"}});
+  durable.state.checkpoints.screening={result:{selection_version:4,research_symbols:symbols}};
+  const runtime=await harness(durable);
+  try {
+    const result=await runtime.run(symbols);
+    assert.equal(result.execution.status,"study_only");
+    assert.equal(result.decisions.length,2);
+    assert.ok(result.decisions.every(d=>d.action==="WATCH"&&d.screening.reason==="history_unverified"));
+    assert.equal(runtime.stats.materialized,0);
+    assert.equal(durable.archives.final_decision.policy_version,"opportunity-v4");
+    assertReleased(runtime);
+  } finally { await runtime.dispose(); }
+}));
+
+for (const revision of [3,4]) test("server: v4 revision "+revision+" runs all SDK stages on passed candidates only",{timeout:60000},()=>autonomous(async()=>{
+  const durable=durableRun(), symbols=targets.slice(0,2);
+  Object.assign(durable.state,{scheduled_slot:true,label:"close",close_trial:{arm:"roles-v2"},
+    research_study:"roles-v2",research_policy:{plan_version:"opportunity-v4",plan_revision:revision}});
+  durable.state.checkpoints.screening={result:{selection_version:4,research_symbols:symbols}};
+  durable.state.round_mandate={profile:"neutral",min_cash_reserve_pct:25,max_total_position_pct:75,
+    max_position_pct:12,max_order_value_pct:5,max_cycle_turnover_pct:20,max_daily_trades:6,max_orders_per_cycle:3};
+  durable.respond=(stage,raw,symbol,prompt)=>{
+    const id=symbol+":technical_analyst:1";
+    assert.match(prompt,/利多和利空采用相同的证据门槛/);
+    if (stage==="base_research") {
+      assert.match(prompt,/不得将不宜入场倒推为看空/);
+      return {...raw,direction_grade:5,quality_grade:5};
+    }
+    if ("side" in raw) return {...raw,side:prompt.includes("你是bull")?"bull":"bear",evidence_ids:[id]};
+    if ("plans" in raw) return {...raw,plans:[{plan_id:"repair",target_ref:"high20",stop_ref:"low5",
+      first_resistance_ref:"prev_high",target_basis:"prior high",stop_basis:"structural",
+      invalidation:"below support",breakout_case:"volume",readiness:"now",prerequisite:"",
+      evidence_ids:[id],watch_ref:"",watch_direction:"none",watch_expiry_days:0,
+      debate_grade:5,counter_evidence_ids:[id]}]};
+    if ("role" in raw) return {...raw,assessment:"private-risk-view"};
+    if (revision===4) {
+      assert.match(prompt,/不假定初步动作/);
+      assert.doesNotMatch(prompt,/private-risk-view|independent judgment|"debate_grade":5|"readiness":"now"/);
+      assert.match(prompt,/stop_scenario/);
+    }
+    const risk=stage==="risk_review";
+    const vote={plan_id:"repair",entry_status:risk?"reserve":"support",reason:"independent judgment",
+      confidence:.41,evidence_ids:[id],...(risk?{permission:"allow_probe",weight_cap:.035,fill_cap:101}:
+        {target_weight:.07,max_buy_price:101})};
+    const d={symbol,reason:"synthetic",confidence:.41,action:risk?"WATCH":"BUY",target_weight:risk?0:.07,
+      evidence_ids:[id],preferred_plan:"repair",plan_votes:[vote]};
+    return "decisions" in raw?{...raw,decisions:[d]}:d;
+  };
+  const orig=durable.client.get;
+  durable.client.get=async path=>{
+    if (path.startsWith("/api/portfolio/")) return {cash:100000,holdings:[],tradeHistory:[]};
+    if (path.startsWith("/api/market/")&&path.includes(symbols[0])) {
+      if (path.includes("snapshot")) return {ok:true,realtime:{time:"2026-12-23 14:31:00",price:100,prev_close:101,open:99}};
+      return {ok:true,data:Array.from({length:21},(_,i)=>({date:"2026-12-"+String(i+1).padStart(2,"0"),
+        open:100,low:96,high:i===2?111:102,close:101,volume:1000}))};
+    }
+    return orig(path);
+  };
+  const prev=process.env.ATA_SERVER_MODE;
+  process.env.ATA_SERVER_MODE="1";
+  const runtime=await harness(durable);
+  try {
+    const result=await runtime.run(symbols);
+    assert.equal(result.execution.status,"study_only");
+    assert.deepEqual(Object.keys(durable.archives.stock_progress.debates),[symbols[0]]);
+    assert.equal(result.decisions.length,2);
+    assert.equal(runtime.stats.materialized,14);
+    assert.ok(runtime.stats.prompts.some(p=>p.prompt.includes("allow_probe")));
+    const [trial,filtered]=result.decisions;
+    assert.equal(trial.action,"BUY",JSON.stringify(trial.buy_consensus));
+    assert.equal(trial.buy_consensus.votes,3);
+    assert.equal(trial.target_weight,.02);
+    if (revision===4) assert.equal(trial.entry_review.stop_scenario.weight,.02);
+    assert.equal(filtered.action,"WATCH");
+    assertReleased(runtime);
+  } finally {
+    await runtime.dispose();
+    if (prev===undefined) delete process.env.ATA_SERVER_MODE;
+    else process.env.ATA_SERVER_MODE=prev;
+  }
+}));
+
+test("server: matched hypotheses run inside the SDK and never submit a closing study", {timeout:60000}, () => autonomous(async()=>{
+  const durable=durableRun(), symbols=targets.slice(0,2);
+  Object.assign(durable.state,{scheduled_slot:true,label:"close",close_trial:{arm:"roles-v2"},
+    research_study:"roles-v2",research_policy:{plan_version:"plans-v3"}});
+  durable.state.checkpoints.screening={result:{selection_version:4,research_symbols:symbols}};
+  const previous=process.env.ATA_SERVER_MODE;
+  process.env.ATA_SERVER_MODE="1";
+  try {
+    const runtime=await harness(durable);
+    try {
+      const result=await runtime.run(symbols);
+      assert.equal(result.execution.status,"study_only");
+      assert.ok(result.decisions.every(d=>d.action==="WATCH"));
+      assert.equal(durable.archives.final_decision.policy_version,"plans-v3");
+      assert.deepEqual(Object.keys(durable.archives.stock_progress.debates),symbols);
+      assert.equal(runtime.stats.materialized,22);
+      assert.ok(runtime.stats.peak<=2);
+      assertReleased(runtime);
+    } finally { await runtime.dispose(); }
+  } finally {
+    if (previous===undefined) delete process.env.ATA_SERVER_MODE;
+    else process.env.ATA_SERVER_MODE=previous;
+  }
 }));

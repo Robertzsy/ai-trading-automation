@@ -212,18 +212,22 @@ def canonical_fundamentals(raw: Mapping[str, Any], *, symbol: str, market: str) 
     }
 
 
-def canonical_macro(as_of: str | None = None) -> Dict[str, Any]:
+def canonical_macro(as_of: str | None = None, *, market: str = "cn",
+                    cutoff: datetime | None = None) -> Dict[str, Any]:
     try:
-        from engine.macro import DATA_ROOT, latest_dates, report_path
+        from engine.macro import latest_brief
 
-        dates = [day for day in latest_dates(DATA_ROOT) if not as_of or (_date(day) or "9999") <= as_of]
-        if not dates:
-            return {"date": None, "content": "", "source": "engine.macro"}
-        path = report_path(dates[0], DATA_ROOT)
-        content = path.read_text(encoding="utf-8")[:20000] if path.exists() else ""
-        return {"date": _date(dates[0]), "content": content, "source": "engine.macro"}
+        zone = ZoneInfo(MARKET_ZONE[market])
+        if cutoff is None and as_of and as_of < datetime.now(zone).date().isoformat():
+            cutoff = market_datetime(f"{as_of}T23:59:59.999999", market)
+        brief = latest_brief(as_of=as_of, cutoff=cutoff)
+        if brief:
+            observed = market_datetime(brief.get("available_at"), market)
+            day = observed.astimezone(zone).date().isoformat() if observed else brief["date"]
+            return {"date": day, "content": brief["content"], "source": "engine.macro"}
     except Exception:  # noqa: BLE001 - macro is optional context
-        return {"date": None, "content": "", "source": "engine.macro"}
+        logger.warning("Macro context unavailable", exc_info=True)
+    return {"date": None, "content": "", "source": "engine.macro"}
 
 
 def canonical_portfolio(market: str, packets: Mapping[str, Any] | None = None) -> Dict[str, Any]:
@@ -558,7 +562,7 @@ def build_snapshot(market: str, symbols: Iterable[str], as_of: str, *,
         "as_of": as_of,
         "market": market,
         "symbols": packets,
-        "macro": canonical_macro(as_of),
+        "macro": canonical_macro(as_of, market=market, cutoff=cutoff),
         "portfolio": portfolio,
         "mandate": canonical_mandate(market),
     }

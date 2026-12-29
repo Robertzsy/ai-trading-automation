@@ -15,10 +15,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { mkdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { createHistoryHandler } from "./market-history.js";
+import { createHistoryHandler, createQuoteHandler } from "./market-history.js";
 
 export const name = "@ai-trading-automation/dsh-product-shell";
-export const inject = ["webServer", "workspaceRegistry"];
+export const inject = ["webServer", "workspaceRegistry", "connection"];
 
 const engineBase = () =>
   (process.env.INVESTMENT_ENGINE_URL ?? "http://127.0.0.1:8790").replace(/\/+$/, "");
@@ -63,6 +63,7 @@ async function readBody(req, limit = 1_000_000) {
 }
 
 export function apply(ctx) {
+  const serverMode = process.env.ATA_SERVER_MODE === "1";
   const require = createRequire(import.meta.url);
   const dshEntry = require.resolve("@deepseek-ai/dsh/package.json");
   const runtime = {dsh:JSON.parse(readFileSync(dshEntry,"utf8")).version};
@@ -107,12 +108,33 @@ export function apply(ctx) {
   }, "ai-trading-automation: request-timeout hardening");
 
   ctx.effect(() => {
-    const historyRoute = ctx.webServer.register({
+    // These routes mount directly on webServer, outside the Connection RPC
+    // handler. Apply the same browser admission checks on the Linux host.
+    const register = (route) => ctx.webServer.register(serverMode ? {
+      ...route,
+      handler(req, res) {
+        const admission = ctx.connection.admit(req);
+        const rejection = "rejection" in admission ? admission.rejection :
+          admission.peer.principal.kind === "owner" ? undefined : 403;
+        if (rejection !== undefined) {
+          req.resume();
+          sendJson(res, rejection, { ok: false, error: "Browser request not authorized" });
+          return;
+        }
+        return route.handler(req, res);
+      },
+    } : route);
+    const historyRoute = register({
       kind: "exact",
       path: "/api/investment/history",
       handler: createHistoryHandler(engineFetch, sendJson),
     });
-    const summary = ctx.webServer.register({
+    const quoteRoute = register({
+      kind: "exact",
+      path: "/api/investment/quote",
+      handler: createQuoteHandler(engineFetch, sendJson),
+    });
+    const summary = register({
       kind: "exact",
       path: "/api/investment/summary",
       handler: async (req, res) => {
@@ -121,12 +143,11 @@ export function apply(ctx) {
           return;
         }
         try {
-          const [status, reports, macro, analysis, analysisRuns] = await Promise.all([
+          const [status, reports, macro, analysisRuns] = await Promise.all([
             engineFetch("/api/status").catch((error) => ({ error: error.message })),
             engineFetch("/api/reports?limit=12").catch((error) => ({ error: error.message })),
             engineFetch("/api/macro/latest").catch((error) => ({ error: error.message })),
-            engineFetch("/api/analysis/latest").catch((error) => ({ error: error.message })),
-            engineFetch("/api/analysis/runs?limit=8").catch((error) => ({ error: error.message })),
+            engineFetch("/api/analysis/runs?limit=8&view=summary").catch((error) => ({ error: error.message })),
           ]);
           const portfolios = {};
           for (const market of ["cn", "hk", "us", "etf"]) {
@@ -138,7 +159,7 @@ export function apply(ctx) {
             portfolios,
             reports,
             macro,
-            analysis: analysis?.analysis ?? null,
+            analysis: analysisRuns?.runs?.[0] ?? null,
             analysisRuns: analysisRuns?.runs ?? [],
             engine: engineBase(),
             runtime,
@@ -149,13 +170,17 @@ export function apply(ctx) {
         }
       },
     });
-    const configRoute = ctx.webServer.register({
+    const configRoute = register({
       kind: "exact",
       path: "/api/investment/config",
       handler: async (req, res) => {
         try {
           if (req.method === "GET") {
-            sendJson(res, 200, await engineFetch("/api/config"));
+            const payload = await engineFetch("/api/config");
+            if (serverMode) {
+              payload.server = { modelKeyConfigured: Boolean(process.env.DEEPSEEK_API_KEY?.trim()) };
+            }
+            sendJson(res, 200, payload);
           } else if (req.method === "POST") {
             const body = await readBody(req);
             sendJson(res, 200, await engineFetch("/api/config/update", { method: "POST", body }));
@@ -167,11 +192,20 @@ export function apply(ctx) {
         }
       },
     });
-    const webhookRoute = ctx.webServer.register({
+    const webhookRoute = register({
       kind: "exact",
       path: "/api/investment/webhook",
       handler: async (req, res) => {
         try {
+          if (serverMode) {
+            if (req.method === "GET") {
+              sendJson(res, 200, { ok: true, managed: true, configured: Boolean(process.env.NOTIFY_WEBHOOK_URL?.trim()) });
+            } else {
+              req.resume();
+              sendJson(res, 403, { ok: false, error: "Credentials are managed by the server administrator" });
+            }
+            return;
+          }
           if (req.method === "GET") {
             // Never leak the stored value back to the browser: only report
             // whether a webhook is configured.
@@ -197,7 +231,7 @@ export function apply(ctx) {
         }
       },
     });
-    const commandRoute = ctx.webServer.register({
+    const commandRoute = register({
       kind: "exact",
       path: "/api/investment/command",
       handler: async (req, res) => {
@@ -225,7 +259,7 @@ export function apply(ctx) {
     // proxy routes. Analysis rounds are asynchronous engine jobs, so none of
     // these requests stays open for the duration of a round.
 
-    const analysisRoute = ctx.webServer.register({
+    const analysisRoute = register({
       kind: "exact",
       path: "/api/investment/analysis",
       handler: async (req, res) => {
@@ -257,7 +291,7 @@ export function apply(ctx) {
               const limit = (url.searchParams.get("limit") ?? "20").trim();
               const market = (url.searchParams.get("market") ?? "").trim();
               const query = `limit=${encodeURIComponent(limit)}${market ? `&market=${encodeURIComponent(market)}` : ""}`;
-              sendJson(res, 200, await engineFetch(`/api/analysis/runs?${query}`));
+              sendJson(res, 200, await engineFetch(`/api/analysis/runs?view=summary&${query}`));
               return;
             }
             if (action === "latest") {
@@ -271,9 +305,7 @@ export function apply(ctx) {
               return;
             }
             if (action === "screening") {
-              // Read-only screening cache (symbols + audit timestamp). The UI
-              // uses this to decide whether the last screening is still fresh
-              // (30-minute TTL) before reusing it for a new analysis round.
+              // Previous screening results can populate the listed-securities form.
               const market = (url.searchParams.get("market") ?? "").trim().toLowerCase();
               if (!["cn", "hk", "us", "etf"].includes(market)) {
                 sendJson(res, 400, { ok: false, error: "market 必须是 cn、hk、us 或 etf" });
@@ -306,10 +338,13 @@ export function apply(ctx) {
               return;
             }
             if (action === "start") {
-              // Mirror the engine's manual-entry contract in the proxy so an
-              // obviously invalid request never reaches the engine at all.
-              const symbols = Array.isArray(body.symbols) ? body.symbols : [];
-              if (symbols.length === 0) {
+              const symbolsSource = String(body.symbols_source ?? "").trim().toLowerCase();
+              const symbols = body.symbols === undefined ? [] : body.symbols;
+              if (!Array.isArray(symbols)) {
+                sendJson(res, 400, { ok: false, error: "symbols 必须是数组" });
+                return;
+              }
+              if (!symbols.length && symbolsSource !== "screening") {
                 sendJson(res, 400, {
                   ok: false,
                   error: "手动分析必须提供 symbols：请先运行选股得到标准化候选列表（或直接传入用户点名的股票）",
@@ -327,7 +362,7 @@ export function apply(ctx) {
                   cycle_id: body.cycle_id,
                   market,
                   symbols,
-                  symbols_source: body.symbols_source,
+                  symbols_source: symbolsSource,
                   label: body.label,
                   goal_id: body.goal_id,
                   retry: body.retry === true,
@@ -358,7 +393,7 @@ export function apply(ctx) {
       },
     });
 
-    const reportsRoute = ctx.webServer.register({
+    const reportsRoute = register({
       kind: "exact",
       path: "/api/investment/reports",
       handler: async (req, res) => {
@@ -393,7 +428,7 @@ export function apply(ctx) {
       },
     });
 
-    const deskRoute = ctx.webServer.register({
+    const deskRoute = register({
       kind: "prefix",
       path: "/api/investment/desk",
       handler: async (req, res) => {
@@ -419,6 +454,7 @@ export function apply(ctx) {
 
     return () => {
       historyRoute();
+      quoteRoute();
       summary();
       configRoute();
       webhookRoute();

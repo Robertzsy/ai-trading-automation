@@ -2,6 +2,7 @@
 /**
  * 一键执行：采集 + 报告 + 更新标记
  * 用法: node run.js <daily|weekly|monthly|yearly> [--date YYYY-MM-DD]
+ * 滚动日报: node run.js daily --as-of ISO_TIMESTAMP
  */
 
 const { execFileSync } = require('child_process');
@@ -9,9 +10,8 @@ const path = require('path');
 
 const SCRIPTS_DIR = __dirname;
 
-function run(period, refDate) {
+function run(period, extraArgs) {
   console.error(`\n🚀 执行 ${period} 报告流程\n`);
-  const extraArgs = refDate ? ['--date', refDate] : [];
 
   console.error('━━━ Step 1/2: 采集新闻 ━━━');
   try {
@@ -45,6 +45,8 @@ const args = process.argv.slice(2);
 const period = args[0];
 const dateIndex = args.indexOf('--date');
 const refDate = dateIndex >= 0 ? args[dateIndex + 1] : null;
+const asOfIndex = args.indexOf('--as-of');
+const asOf = asOfIndex >= 0 ? args[asOfIndex + 1] : null;
 if (!period || !['daily', 'weekly', 'monthly', 'yearly'].includes(period)) {
   console.error('用法: node run.js <daily|weekly|monthly|yearly> [--date YYYY-MM-DD]');
   process.exit(1);
@@ -53,5 +55,9 @@ if (refDate && !/^\d{4}-\d{2}-\d{2}$/.test(refDate)) {
   console.error('日期格式必须为 YYYY-MM-DD');
   process.exit(1);
 }
+if (asOfIndex >= 0 && (period !== 'daily' || dateIndex >= 0 || !Number.isFinite(Date.parse(asOf)))) {
+  console.error('--as-of 需要 ISO 时间戳，仅用于滚动日报');
+  process.exit(1);
+}
 
-run(period, refDate);
+run(period, asOf ? ['--as-of', asOf] : refDate ? ['--date', refDate] : []);

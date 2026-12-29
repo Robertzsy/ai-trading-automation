@@ -27,6 +27,8 @@ class StrategyDefinition:
     min_cash_reserve_pct: float
     max_position_pct: float
     max_order_value_pct: float
+    # Percentage of the capped entry budget when exactly three layers support a buy.
+    three_vote_size_pct: float
     min_confidence: float
     max_cycle_turnover_pct: float
     max_orders_per_cycle: int
@@ -49,6 +51,7 @@ STRATEGIES: Dict[str, StrategyDefinition] = {
         min_cash_reserve_pct=45,
         max_position_pct=8,
         max_order_value_pct=3,
+        three_vote_size_pct=10,
         min_confidence=0.75,
         max_cycle_turnover_pct=10,
         max_orders_per_cycle=2,
@@ -69,6 +72,7 @@ STRATEGIES: Dict[str, StrategyDefinition] = {
         min_cash_reserve_pct=25,
         max_position_pct=12,
         max_order_value_pct=5,
+        three_vote_size_pct=25,
         min_confidence=0.60,
         max_cycle_turnover_pct=20,
         max_orders_per_cycle=3,
@@ -89,6 +93,7 @@ STRATEGIES: Dict[str, StrategyDefinition] = {
         min_cash_reserve_pct=5,
         max_position_pct=20,
         max_order_value_pct=8,
+        three_vote_size_pct=40,
         min_confidence=0.55,
         max_cycle_turnover_pct=40,
         max_orders_per_cycle=5,
@@ -182,3 +187,22 @@ def effective_configs(
     risk["min_cash_reserve_pct"] = selected["min_cash_reserve_pct"]
     risk["max_drawdown_pct"] = selected["max_drawdown_pct"]
     return auto, trade, market
+
+
+def round_policy(market, config, mandate=None):
+    """Immutable US paper study baseline. Never serialize credentials or full config."""
+    selected = mandate or get_mandate()
+    auto, trade, instrument = effective_configs(
+        config.autonomous, config.trading, config.market_config(market), selected)
+    limits = {k: auto.get(k) for k in (
+        "max_total_position_pct", "max_position_pct", "max_order_value_pct",
+        "min_confidence", "max_cycle_turnover_pct", "max_orders_per_cycle", "drawdown_reduce_pct")}
+    limits["max_daily_trades"] = trade.get("max_daily_trades")
+    for key in ("min_cash_reserve_pct", "max_drawdown_pct", "single_stock_max_pct"):
+        limits[key] = instrument.get("risk", {}).get(key)
+    return {
+        "version": "us-v4-consensus-v1", "profile": selected["profile"],
+        "source": "mandate" if MANDATE_FILE.exists() or selected.get("selected_by") != "system-default" else "runtime",
+        "preset": {k: selected.get(k) for k in [*limits, "three_vote_size_pct"]},
+        "limits": limits,
+    }

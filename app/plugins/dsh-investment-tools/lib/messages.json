@@ -279,26 +279,18 @@
     "zh": "共享取证归档接口失败；本轮数据追溯不完整",
     "en": "Shared evidence archive request failed; traceability is incomplete"
   },
-  "workflow.base.research.success.ratio": {
-    "zh": "基础研究成功率 ",
-    "en": "Base research success ratio "
+  "workflow.base.research.coverage.note": {
+    "zh": "{symbol} 完成 {completed}/4 项基础研究，缺少{missing}。置信度按原值的 {percent}% 计，本轮保留观察。",
+    "en": "{symbol} completed {completed} of 4 base analyses and is missing {missing}. Confidence is scaled to {percent}% of the original. This security remains on watch."
   },
-  "workflow.is.below.threshold": {
-    "zh": " 未达到阈值 ",
-    "en": " is below threshold "
+  "workflow.no.usable.base.research": {
+    "zh": "本轮没有可用的基础研究结果，已为所有标的保存缺项和观察记录。",
+    "en": "No base analysis could be used in this round. All securities are retained on watch with their missing analyses recorded."
   },
-  "workflow.fail.safe.rules.block.submission.for.this.round": {
-    "zh": "，本轮按故障安全规则停止提交",
-    "en": "; fail-safe rules block submission for this round"
-  },
-  "workflow.base.research.incomplete.forced.hold": {
-    "zh": " 基础研究不完整，已强制 HOLD",
-    "en": " base research incomplete; forced HOLD"
-  },
-  "workflow.base.research.incomplete.excluded.from.candidate.decisions": {
-    "zh": " 基础研究不完整，已从候选决策排除",
-    "en": " base research incomplete; excluded from candidate decisions"
-  },
+  "workflow.base.research.role.technical_analyst": {"zh": "技术分析", "en": "technical analysis"},
+  "workflow.base.research.role.fundamentals_analyst": {"zh": "基本面分析", "en": "fundamental analysis"},
+  "workflow.base.research.role.news_analyst": {"zh": "新闻分析", "en": "news analysis"},
+  "workflow.base.research.role.sentiment_analyst": {"zh": "情绪分析", "en": "sentiment analysis"},
   "workflow.full.multi.role.analysis.completed": {
     "zh": "全流程多角色分析完成",
     "en": "Full multi-role analysis completed"

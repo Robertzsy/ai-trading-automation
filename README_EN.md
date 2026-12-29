@@ -93,6 +93,8 @@ python -m venv .venv
 
 Open `http://127.0.0.1:4567`, then configure the model and API key in Settings.
 
+For a single-host Linux installation with browser access, see [Linux server deployment](scripts/linux/README.md).
+
 ## Core Investment Logic
 
 Quantitative methods identify candidates. AI tests investment theses. Allocation rules shape portfolio proposals. Code-based risk checks constrain final paper execution.

@@ -9,6 +9,7 @@ import yaml
 from dotenv import load_dotenv
 
 from engine.paths import config_dir, data_root, market_config_dir
+from engine.server_mode import is_server_mode
 
 # ── project root (code root) ──────────────────────────
 ROOT = Path(__file__).resolve().parent.parent
@@ -18,7 +19,7 @@ def _default_config_path() -> Path:
     return (Path(p) if Path(p).is_absolute() else data_root() / p) if p else config_dir() / "config.yaml"
 
 # ── load env ────────────────────────────────────────
-loaded = load_dotenv(data_root() / ".env") or load_dotenv(ROOT / ".env.example") or None
+loaded = None if is_server_mode() else (load_dotenv(data_root() / ".env") or load_dotenv(ROOT / ".env.example") or None)
 
 # ── config singleton ─────────────────────────────
 class AppConfig:

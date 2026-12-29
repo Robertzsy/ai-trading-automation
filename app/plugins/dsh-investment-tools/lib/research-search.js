@@ -5,7 +5,7 @@ import { launchEnvironmentOf } from "@deepseek-ai/dsh-launch-environment";
 import { attributionHeaders } from "@deepseek-ai/dsh-llm";
 import { WebError } from "@deepseek-ai/dsh-web";
 import { Config, WEB_SEARCH_DEEPSEEK_SETTINGS_NAMESPACE } from "@deepseek-ai/dsh-web-search-deepseek";
-import { canonicalNewsUrl } from "./research-news.js";
+import { canonicalNewsUrl, sourceDate } from "./research-news.js";
 import { normalizeUsage } from "./analysis-meter.js";
 
 export { Config };
@@ -44,10 +44,15 @@ export function mapSearchResponse(response, { enrich = true } = {}) {
     const url = canonicalNewsUrl(hit.url); if (!url) continue;
     const article = articles.find(item => canonicalNewsUrl(item.url) === url);
     const source = { url: hit.url, title: hit.title ?? "", snippet: excerpts.get(url) ?? hit.snippet ?? "",
-      publishedAt: hit.page_age ?? hit.published_at, model_summary: typeof article?.summary === "string" ? article.summary : null,
+      publishedAt: sourceDate(hit).publication_date_raw ?? undefined, model_summary: typeof article?.summary === "string" ? article.summary : null,
       model_published_at: typeof article?.published_at === "string" ? article.published_at : null };
     const before = sources.get(url);
-    if (!before || source.snippet.length > before.snippet.length) sources.set(url, source);
+    if (!before) sources.set(url,source);
+    else {
+      if(source.snippet.length>before.snippet.length) before.snippet=source.snippet;
+      if(!before.title) before.title=source.title;
+      if(!sourceDate(before).published_at && sourceDate(source).published_at) before.publishedAt=source.publishedAt;
+    }
   }
   const order = new Map(articles.map((item, index) => [canonicalNewsUrl(item.url), index]));
   const ordered = [...sources.values()].sort((a, b) => (order.get(canonicalNewsUrl(a.url)) ?? Infinity) - (order.get(canonicalNewsUrl(b.url)) ?? Infinity));

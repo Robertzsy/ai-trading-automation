@@ -352,12 +352,14 @@ export function apply(ctx, config) {
       note: { type: "string", description: "本轮分析摘要，写入报告正文" },
       idempotency_key: { type: "string", required: true, description: "稳定幂等键（必填）：提交固定分析流程的最终决策时使用该轮 cycle_id。同一键只执行一次，重试返回原结果；同键不同决策内容会被拒绝。" },
     },
-    async ({ market, decisions, label, note = "", idempotency_key = "" }) =>
-      client.issue(
+    async ({ market, decisions, label, note = "", idempotency_key = "" }) => {
+      if (process.env.ATA_READONLY_STUDY) throw new Error("Read-only study cannot submit orders");
+      return client.issue(
         "submit_decisions",
         { market, decisions, label: String(label || "dsh-manual").slice(0, 40), note, idempotency_key },
         { requestedBy: "dsh-tools", timeoutMs: 300000 },
-      ),
+      );
+    },
     { timeoutMs: 300000 },
   );
 

@@ -93,6 +93,8 @@ python -m venv .venv
 
 然后访问 `http://127.0.0.1:4567`，在设置页配置模型与 API Key。
 
+Linux 单机服务器可用浏览器访问，部署步骤见 [Linux 服务器部署](scripts/linux/README.md)。
+
 ## 核心投资逻辑
 
 量化发现候选，AI检验投资逻辑，配置规则形成组合建议，代码风控约束最终模拟执行。

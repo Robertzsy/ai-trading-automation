@@ -95,9 +95,10 @@ export function validateStage(stage, value, schemas, symbols, registry, task = {
     for (const item of value) {
       if (!symbols.includes(item.symbol) || seen.has(item.symbol)) throw new Error("基础研究股票身份不匹配");
       seen.add(item.symbol);
-      if (!Array.isArray(item.analyses) || item.analyses.length !== 4) throw new Error("四类基础研究不完整");
+      if (!Array.isArray(item.analyses)) throw new Error("基础研究角色结果必须是数组");
       const roles = new Set(["technical_analyst", "fundamentals_analyst", "news_analyst", "sentiment_analyst"]);
       for (const row of item.analyses) {
+        if (row == null) continue;
         check("baseResearch", row, item.symbol);
         if (row.symbol !== item.symbol || !roles.delete(row.role)) throw new Error("基础研究角色身份不匹配");
         for (const evidence of row.evidence) {
@@ -106,11 +107,11 @@ export function validateStage(stage, value, schemas, symbols, registry, task = {
         }
       }
     }
-    if (seen.size !== symbols.length) throw new Error("基础研究缺少目标股票");
   } else if (stage === "research_debate") {
     if (!Array.isArray(value)) throw new Error("研究辩论必须是数组");
+    const expected = new Set(Array.isArray(task.research) ? task.research.map(row => row.symbol) : symbols);
     for (const item of value) {
-      if (!symbols.includes(item.symbol) || seen.has(item.symbol)) throw new Error("研究辩论股票身份不匹配");
+      if (!symbols.includes(item.symbol) || !expected.has(item.symbol) || seen.has(item.symbol)) throw new Error("研究辩论股票身份不匹配");
       seen.add(item.symbol);
       if (!Array.isArray(item.sides) || item.sides.length !== 2 * (task.rounds ?? 1)) throw new Error("多空意见不完整");
       if (item.sides.filter(row => row.side === "bull").length !== (task.rounds ?? 1) || item.sides.filter(row => row.side === "bear").length !== (task.rounds ?? 1)) throw new Error("多空角色身份不匹配");
@@ -118,7 +119,7 @@ export function validateStage(stage, value, schemas, symbols, registry, task = {
       check("researchManager", item.manager, item.symbol); check("trader", item.trader, item.symbol);
       if (item.manager.symbol !== item.symbol || item.trader.symbol !== item.symbol) throw new Error("个股裁决身份不匹配");
     }
-    if (seen.size !== symbols.length) throw new Error("研究裁决缺少目标股票");
+    if (seen.size !== expected.size) throw new Error("研究裁决缺少目标股票");
   } else if (stage === "portfolio_draft") check("portfolio", value);
   else if (stage === "risk_review") {
     if (!Array.isArray(value?.views) || value.views.length !== 3 * (task.rounds ?? 1)) throw new Error("风险三方意见不完整");

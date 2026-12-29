@@ -1,0 +1,12 @@
+[Unit]
+Description=Refresh the macro briefing daily on Asia and US schedules
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Asia/Shanghai
+OnCalendar=*-*-* 12:30:00 Asia/Shanghai
+OnCalendar=*-*-* 09:00:00 America/New_York
+OnCalendar=*-*-* 11:30:00 America/New_York
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

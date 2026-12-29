@@ -16,13 +16,14 @@ error simply leaves the original snapshot untouched and records the gap.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional
 
 from engine import paths
 
@@ -290,19 +291,43 @@ def tushare_snapshot(market: str) -> Dict[str, Dict[str, Any]]:
 
 
 # ── enrichment ──────────────────────────────────────────────────────────
-def _history_high_low(history: Iterable[Dict[str, Any]]) -> Tuple[Optional[float], Optional[float]]:
-    highs: List[float] = []
-    lows: List[float] = []
+def _check_annual_range(quote: Dict[str, Any], history: Iterable[Dict[str, Any]]) -> None:
+    """Short snapshots may disprove an annual extreme but cannot establish it."""
+    def parse_day(raw):
+        try:
+            return date.fromisoformat(str(raw)[:10])
+        except ValueError:
+            return None
+
+    def price(raw):
+        n = _number(raw)
+        return n if n and math.isfinite(n) and n > 0 else None
+
+    end = parse_day(quote.get("time"))
+    bars = {}
     for row in history or []:
-        high = _number(row.get("high"))
-        low = _number(row.get("low"))
-        if high is not None:
-            highs.append(high)
-        if low is not None and low > 0:
-            lows.append(low)
-    if not highs or not lows:
-        return None, None
-    return max(highs), min(lows)
+        if not end or not isinstance(row, dict):
+            continue
+        day = parse_day(row.get("date"))
+        if day and 0 <= (end - day).days < 364:
+            high, low = price(row.get("high")), price(row.get("low"))
+            if high and low and high >= low:
+                bars[day] = (high, low)
+    days = sorted(bars)
+    # Reject sparse/discontinuous history, including stale symbol aliases.
+    covered = (len(days) >= 200 and (end - days[0]).days >= 357 and (end - days[-1]).days <= 7
+               and all((b - a).days <= 14 for a, b in zip(days, days[1:])))
+    for index, key, pick in ((0, "high", max), (1, "low", min)):
+        field = key + "_52w"
+        values = [bar[index] for bar in bars.values()]
+        today = price(quote.get(key))
+        values.extend(n for n in (today, price(quote.get("price"))) if n)
+        observed = pick(values) if values else None
+        reported = price(quote.get(field))
+        if covered and (today or end in bars):
+            quote[field] = observed
+        elif not reported or (observed and abs(pick(observed, reported) - reported) > .01):
+            quote.pop(field, None)
 
 
 def _record_data_quality(
@@ -344,13 +369,7 @@ def enrich_snapshot(symbol: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     sources: List[str] = []
     gaps: List[str] = []
 
-    # 52-week high/low and amplitude are derivable from the history already in
-    # the payload, so repair them before asking any network source.
-    high_52w, low_52w = _history_high_low(payload.get("history") or [])
-    if high_52w is not None:
-        realtime["high_52w"] = high_52w
-    if low_52w is not None:
-        realtime["low_52w"] = low_52w
+    _check_annual_range(realtime, payload.get("history") or [])
     prev_close = _number(realtime.get("prev_close")) or _number(realtime.get("price"))
     day_high = _number(realtime.get("high"))
     day_low = _number(realtime.get("low"))

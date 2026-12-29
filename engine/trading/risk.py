@@ -51,13 +51,19 @@ def _round_lot(shares: float, lot_size: int) -> int:
 
 
 def _today_trade_count(account: Mapping[str, Any], now: datetime) -> int:
-    prefix = now.date().isoformat()
-    return sum(
-        1
-        for trade in account.get("tradeHistory", [])
-        if str(trade.get("date", trade.get("time", ""))).startswith(prefix)
-        and str(trade.get("status", "filled")).lower() == "filled"
-    )
+    count = 0
+    for trade in account.get("tradeHistory", []):
+        if str(trade.get("status", "filled")).lower() != "filled":
+            continue
+        stamp = str(trade.get("date", trade.get("time", "")))
+        try:
+            at = datetime.fromisoformat(stamp)
+        except ValueError:
+            continue
+        if now.tzinfo and at.tzinfo:
+            at = at.astimezone(now.tzinfo)
+        count += int(at.date() == now.date())
+    return count
 
 
 def _equity(account: Mapping[str, Any], prices: Mapping[str, float]) -> float:

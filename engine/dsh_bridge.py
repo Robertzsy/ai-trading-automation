@@ -28,7 +28,8 @@ from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence
 
 from engine.config import cfg
-from engine.paths import APP_ROOT, runtime_dir
+from engine.paths import APP_ROOT, data_root, runtime_dir
+from engine.server_mode import ENVIRONMENT_CREDENTIALS_PATCH, SERVER_TOOLS_PATCH, is_server_mode
 
 logger = logging.getLogger("ai-trading-automation.dsh-bridge")
 
@@ -92,6 +93,9 @@ def _resolve_dsh_home(app_dir: Path) -> str:
       3. ``%LOCALAPPDATA%\\InvestmentAuto`` — the installed data root.
       4. ``<app>/dev-home`` — the in-repo development home.
     """
+    if is_server_mode():
+        return str(data_root())
+
     configured = str(_bridge_config().get("dsh_home", "") or "")
     if configured:
         # Resolved against the app root (like app_dir) so a relative value cannot
@@ -118,6 +122,8 @@ def _resolve_dsh_home(app_dir: Path) -> str:
 def _round_task(market: str, cycle_type: str, context: Mapping[str, Any]) -> str:
     catch_up = bool(context.get("catch_up"))
     submit = bool(cfg.autonomous.get("auto_execute", False)) and (not catch_up or bool(cfg.autonomous.get("trade_on_catch_up", False)))
+    if context.get("close_trial"):
+        submit = False
     scheduled_at = context.get("scheduled_at")
     schedule_text = scheduled_at.isoformat(timespec="minutes") if isinstance(scheduled_at, datetime) else str(scheduled_at or "")
     kind = "收盘复盘轮次" if cycle_type == "close" else "盘中轮次"
@@ -406,12 +412,18 @@ class DshBridgeRunner:
         configured_timeout = int(_bridge_config().get("node_timeout_seconds", 0) or 0)
         self.timeout_seconds = int(timeout_seconds or configured_timeout or 1800)
 
-    def _spawn(self, market: str, task: str, label: str, cycle_id: str, *, language: str | None = None, catch_up: bool = False) -> Dict[str, Any]:
+    def _spawn(self, market: str, task: str, label: str, cycle_id: str, *, language: str | None = None,
+               catch_up: bool = False, timeout_limit: int | None = None) -> Dict[str, Any]:
         """Run one headless DSH round (shared by scheduled and analysis rounds)."""
         from engine.subprocess_utils import decode_subprocess_output, hidden_subprocess_kwargs
 
         from engine import analysis_runs
         from engine.localization import output_language
+        server = is_server_mode()
+        if server and not os.getenv("DEEPSEEK_API_KEY", "").strip():
+            error = "Linux background research requires the DEEPSEEK_API_KEY service credential"
+            self._fail_running(cycle_id, error)
+            return {"status": "error", "error": error}
         saved_run = analysis_runs.get(cycle_id)
         language = saved_run.get("output_language", "zh") if saved_run else (language or output_language())
         task += "\nOUTPUT LANGUAGE: " + ("Use English for all generated prose. Preserve codes, numbers, currencies and original citations." if language == "en" else "所有新生成的解释使用简体中文，机器字段与原始引用保持原样。")
@@ -420,13 +432,17 @@ class DshBridgeRunner:
         env["DSH_TELEMETRY_DISABLED"] = "1"
         # Research children can use their tools without interactive prompts.
         # The coordinator guard forbids background coding/self-repair.
-        env["DSH_PERMISSION_MODE"] = "danger-full-access"
+        env["DSH_PERMISSION_MODE"] = "read-only" if server else "danger-full-access"
         env["ATA_AUTONOMOUS_ROUND"] = "1"
+        if saved_run and saved_run.get("research_study"):
+            env["ATA_READONLY_STUDY"] = saved_run["research_study"]
+            task += "\n本轮为只读研究对照，submit=false，不得调用提交或任何交易写操作。"
         env["INVESTMENT_CYCLE_ID"] = cycle_id
         env["ATA_ROUND_CATCH_UP"] = "1" if catch_up else "0"
         # Give workflow cancellation/disposal time to finish before Python's
         # hard process timeout. Identical 30-minute deadlines used to race.
-        env["ATA_ROUND_DEADLINE_MS"] = str(int((time.time() + max(1, self.timeout_seconds - 30)) * 1000))
+        timeout = min(self.timeout_seconds, timeout_limit) if timeout_limit is not None else self.timeout_seconds
+        env["ATA_ROUND_DEADLINE_MS"] = str(int((time.time() + max(1, timeout - 30)) * 1000))
         # Point the round's investment tools at the engine API. The shell
         # passes INVESTMENT_ENGINE_URL to the web process only; the engine
         # process knows its own API port (INVESTMENT_API_PORT) instead.
@@ -437,7 +453,7 @@ class DshBridgeRunner:
         if engine_url:
             env["INVESTMENT_ENGINE_URL"] = engine_url
         home = self.dsh_home or _resolve_dsh_home(self.app_dir)
-        file_credentials = _uses_file_credentials(self.app_dir, home)
+        file_credentials = not server and _uses_file_credentials(self.app_dir, home)
         if home:
             # Isolate background rounds into an internal home (sessions never
             # surface in the product session bar) while inheriting settings
@@ -455,7 +471,10 @@ class DshBridgeRunner:
         # Desktop rounds always install DPAPI, even without a token. Source
         # development keeps the file provider used by dev.ps1's settings page.
         dpapi_patch = self.app_dir / "profiles" / "patches" / "dpapi-credentials.yml"
-        if dpapi_patch.exists() and not file_credentials:
+        if server:
+            command += ["--patch", str(self.app_dir / ENVIRONMENT_CREDENTIALS_PATCH),
+                        "--patch", str(self.app_dir / SERVER_TOOLS_PATCH)]
+        elif dpapi_patch.exists() and not file_credentials:
             try:
                 session_patch = _write_session_patch(dpapi_patch, self.app_dir / "runtime" / "dsh-patches")
             except OSError as exc:
@@ -473,7 +492,7 @@ class DshBridgeRunner:
                 command,
                 cycle_id=cycle_id,
                 capture_output=True,
-                timeout=self.timeout_seconds,
+                timeout=timeout,
                 env=env,
                 **hidden_subprocess_kwargs(),
             )
@@ -481,10 +500,10 @@ class DshBridgeRunner:
             return {"status": "cancelled", "reason": "research_stopped"}
         except subprocess.TimeoutExpired as exc:
             logger.exception("[DSH-BRIDGE:%s] headless round timed out", market)
-            self._fail_running(cycle_id, f"DSH 轮次超时（>{self.timeout_seconds}s），检查点保留")
+            self._fail_running(cycle_id, f"DSH 轮次超时（>{timeout}s），检查点保留")
             return {
                 "status": "error",
-                "error": f"DSH 轮次超时（>{self.timeout_seconds}s）",
+                "error": f"DSH 轮次超时（>{timeout}s）",
                 "stderr_tail": decode_subprocess_output(exc.stderr)[-1000:],
             }
         except OSError as exc:
@@ -525,10 +544,20 @@ class DshBridgeRunner:
         if context.get("trigger") != "manual" and (not _auto_rounds_enabled() or cfg.autonomous.get("operation_mode", "automatic") != "automatic"):
             return {"status": "skipped", "reason": "automatic_research_disabled"}
         label = str(context.get("label", "auto"))[:40]
-        task = _round_task(market, cycle_type, context)
-        spawned = self._spawn(market, task, label, _cycle_id(market, context), language=context.get("output_language"), catch_up=bool(context.get("catch_up")))
+        key = _cycle_id(market, context)
+        if context.get("retry_timeout") is not None:
+            task = _analysis_task(market, context["retry_symbols"], symbols_source="screening",
+                                  label=label, submit=context["retry_submit"], cycle_id=key)
+        else:
+            task = _round_task(market, cycle_type, context)
+        spawned = self._spawn(market, task, label, key, language=context.get("output_language"),
+                              catch_up=bool(context.get("catch_up")), timeout_limit=context.get("retry_timeout"))
         if spawned.get("status") != "generated":
             return spawned
+        if context.get("close_trial"):
+            return dict(status="generated", report_text=spawned.get("report_text"), label=label,
+                        elapsed_seconds=spawned.get("elapsed_seconds"), output_language=spawned.get("output_language","zh"),
+                        research_study=context["close_trial"]["arm"], close_trial=context["close_trial"])
         audit = _latest_audit_since(market, label, spawned.pop("_start_wall"))
         result: Dict[str, Any] = {
             "status": "generated",

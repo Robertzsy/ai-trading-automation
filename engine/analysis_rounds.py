@@ -141,12 +141,27 @@ def _worker(
         from engine import analysis_reports, dsh_bridge
 
         if not symbols:
-            from engine.screening.preview import run_screening_preview
-            analysis_runs.update({"cycle_id": cycle_id, "stage": "screening", "event": "stage_start"})
             from engine.screening.engine import latest_screening
-            cached = latest_screening(market, for_research=True)
+            from engine.screening.preview import run_screening_preview
+
+            analysis_runs.update({"cycle_id": cycle_id, "stage": "screening", "event": "stage_start"})
+            # An explicit full-workflow request starts a new screening pass.
+            cached = None if symbols_source == "screening" else latest_screening(market, for_research=True)
             preview = {"research_symbols": cached["research_symbols"], "audit": cached} if cached else run_screening_preview(market)
             if analysis_runs.is_cancelled(cycle_id):
+                return
+            if not preview.get("research_symbols", preview.get("selected_symbols")):
+                if (preview.get("audit") or {}).get("scored_count", 0) > 0:
+                    analysis_runs.update({"cycle_id": cycle_id, "stage": "screening", "event": "checkpoint",
+                                          "result": preview["audit"]})
+                    analysis_runs.finish({"cycle_id": cycle_id, "decisions": [],
+                                          "warnings": ["本轮无标的达到研究门槛 / No candidates met the quality floor"],
+                                          "execution": {"status": "no_candidates", "fills": []}})
+                    return
+                analysis_runs.finish({
+                    "cycle_id": cycle_id,
+                    "error": "本轮选股没有找到符合条件的标的 / Screening found no eligible securities",
+                }, failed=True)
                 return
             selected = analysis_runs.set_selection(cycle_id, preview)
             symbols = _symbols(selected["symbols"])
@@ -209,7 +224,7 @@ def _worker(
             from engine import feedback
 
             final = analysis_runs.get(cycle_id)
-            if final is not None and final.get("status") in {"completed", "ready_for_execution", "failed", "cancelled"}:
+            if final is not None and not final.get("research_study") and final.get("status") in {"completed", "ready_for_execution", "failed", "cancelled"}:
                 feedback.write_round_feedback(final)
         except Exception:  # noqa: BLE001 - feedback is auxiliary
             logger.exception("[ANALYSIS-ROUND:%s] feedback write failed", cycle_id)
@@ -348,7 +363,7 @@ def start(payload: Mapping[str, Any]) -> Dict[str, Any]:
                     "symbols": symbols,
                     "symbols_source": symbols_source,
                     "submit": _submit_allowed(),
-                    "screening": _screening_meta(market),
+                    "screening": None if not symbols and symbols_source == "screening" else _screening_meta(market),
                 }
             )
             resumed = False
@@ -361,7 +376,7 @@ def start(payload: Mapping[str, Any]) -> Dict[str, Any]:
     return {"ok": True, "started": True, "resumed": resumed, "analysis": analysis_runs.get(cycle_id) or run}
 
 
-def recover_on_startup() -> None:
+def recover_on_startup(*, scheduled_only=False) -> None:
     """Close orphaned rounds while preserving evidence (serve-process only).
 
     Called after the API server is already listening, so the resumed headless
@@ -371,11 +386,13 @@ def recover_on_startup() -> None:
     checkpoints; execution-ready/completed runs are left alone.
     """
     try:
-        rows = analysis_runs.list_runs(limit=100)
+        rows = analysis_runs.list_runs(limit=100, summary=True) if scheduled_only else analysis_runs.list_runs(limit=100)
     except Exception as exc:  # noqa: BLE001
         logger.warning("[ANALYSIS-ROUNDS] startup recovery scan failed: %s", exc)
         return
     for run in rows:
+        if scheduled_only and not run.get("scheduled_slot"):
+            continue
         if run.get("status") != "running":
             continue
         if not analysis_runs.stale_after(run, seconds=STARTUP_STALE_SECONDS):
@@ -394,7 +411,25 @@ def recover_on_startup() -> None:
         if not claim.acquire():
             continue
         try:
-            analysis_runs.finish({"cycle_id": cycle_id, "error": "后台进程中断；已保留检查点，请明确重试后续跑"}, failed=True)
+            current = analysis_runs.get(cycle_id)
+            if not current or not analysis_runs.stale_after(current, seconds=STARTUP_STALE_SECONDS):
+                continue
+            if current.get("scheduled_slot"):
+                from engine.portfolio import account
+                from engine.trading.decision_execution import _idempotency_path
+                receipt = account.load().get("execution_receipts", {}).get(cycle_id)
+                if receipt is not None or _idempotency_path(cycle_id).exists():
+                    # A claim alone cannot tell us whether the broker committed.
+                    # Do not manufacture a fill or reopen this cycle for submission.
+                    if (isinstance(receipt, dict) and current.get("decision_fingerprint")
+                            and receipt.get("decision_fingerprint") == current["decision_fingerprint"]):
+                        analysis_runs.finish({"cycle_id": cycle_id, "execution": dict(receipt, recovered=True)})
+                    else:
+                        analysis_runs.finish({"cycle_id": cycle_id, "error": "发现提交记录，需核对回执，禁止自动重算"}, failed=True)
+                    continue
+            analysis_runs.finish({"cycle_id": cycle_id, "error": "后台进程中断，已保留检查点，请明确重试后续跑"}, failed=True)
+        except Exception:
+            logger.exception("Recovery deferred for %s", cycle_id)
         finally:
             claim.release()
 

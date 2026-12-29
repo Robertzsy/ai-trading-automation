@@ -1,0 +1,24 @@
+- insert:
+    - id: credentials-environment
+      name: '@ai-trading-automation/dsh-dpapi-credentials/lib/environment.js'
+
+- id: plugin-manager
+  disabled: true
+- id: terminal-controller
+  disabled: true
+- id: ui-sidebar-terminal
+  disabled: true
+- id: workspace-files
+  disabled: true
+- id: directory-picker
+  disabled: true
+- id: ui-sidebar-files
+  disabled: true
+- id: ui-deliverables
+  disabled: true
+- id: account-controller
+  disabled: true
+- id: ui-settings-account
+  disabled: true
+- id: ui-settings-models
+  disabled: true

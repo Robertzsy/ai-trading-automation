@@ -93,6 +93,31 @@ def test_turnover_is_normalized_to_base_units_only_once(monkeypatch):
             assert quote["amount_unit"] == "base"
 
 
+def test_partial_history_cannot_replace_a_52_week_extreme_or_validate_a_conflict():
+    from engine.data.external_quotes import _check_annual_range
+    quote = dict(time="2026-12-08 12:31:00", price=100, high=102, low=96, high_52w=150, low_52w=70)
+    rows = [dict(date="2026-12-07", high=120, low=92)]
+    _check_annual_range(quote, rows)
+    assert (quote["high_52w"], quote["low_52w"]) == (150, 70)
+    quote.update(high_52w=102, low_52w=96)
+    _check_annual_range(quote, rows)
+    assert "high_52w" not in quote and "low_52w" not in quote
+    _check_annual_range(quote, rows * 365)
+    assert "high_52w" not in quote
+
+
+def test_annual_range_is_time_bounded_and_includes_intraday_extremes():
+    from datetime import date, timedelta
+    from engine.data.external_quotes import _check_annual_range
+    end = date(2026, 12, 8)
+    quote = dict(time=str(end), price=100, high=130, low=96)
+    rows = [dict(date=str(end-timedelta(days=i)), high=120, low=92)
+            for i in range(1,364) if (end-timedelta(days=i)).weekday()<5]
+    rows.extend([dict(date="2026-12-09", high=150, low=10),dict(date="2025-12-01", high=200, low=20)])
+    _check_annual_range(quote, rows)
+    assert (quote["high_52w"], quote["low_52w"]) == (130, 92)
+
+
 def test_history_command_does_not_silently_truncate_to_sixty_rows():
     source = SCRIPT.read_text(encoding="utf-8")
     assert "const recent60 = allData.slice(-60);" not in source

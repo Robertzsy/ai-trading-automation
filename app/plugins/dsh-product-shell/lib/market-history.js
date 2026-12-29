@@ -21,6 +21,14 @@ export function historySymbol(market, value) {
 }
 
 export function createHistoryHandler(engineFetch, sendJson, now = Date.now) {
+  return createMarketHandler(engineFetch, sendJson, now, false);
+}
+
+export function createQuoteHandler(engineFetch, sendJson, now = Date.now) {
+  return createMarketHandler(engineFetch, sendJson, now, true);
+}
+
+function createMarketHandler(engineFetch, sendJson, now, quote) {
   const cache = new Map();
   return async (req, res) => {
     if (req.method !== 'GET') {
@@ -37,18 +45,20 @@ export function createHistoryHandler(engineFetch, sendJson, now = Date.now) {
         sendJson(res, 200, await previous.pending);
         return;
       }
-      if (previous?.data && query.get('refresh') !== '1' && now() - previous.time < TTL_MS) {
+      if (previous?.data && query.get('refresh') !== '1' && now() - previous.time < (quote ? 30000 : TTL_MS)) {
         sendJson(res, 200, previous.data);
         return;
       }
       // One window supports the sparkline, one year and MA20 warm-up. A bound
       // also prevents arbitrary lookback values fragmenting this small cache.
       const entry = {pending:null, data:null, time:0};
-      entry.pending = engineFetch('/api/market/history?symbol=' + encodeURIComponent(symbol) + '&lookback=280', {
+      const endpoint = quote ? '/api/market/realtime?symbol=' + encodeURIComponent(symbol)
+        : '/api/market/history?symbol=' + encodeURIComponent(symbol) + '&lookback=280';
+      entry.pending = engineFetch(endpoint, {
         signal:AbortSignal.timeout(60000),
       }).then(payload => {
         const data = {...payload, market, symbol, fetched_at:new Date(now()).toISOString()};
-        if (!payload.error && payload.ok !== false && Array.isArray(payload.data) && payload.data.length) {
+        if (!payload.error && payload.ok !== false && (quote ? Number(payload.price)>0 : Array.isArray(payload.data) && payload.data.length)) {
           entry.data = data;
           entry.time = now();
         } else cache.delete(key);
@@ -64,7 +74,7 @@ export function createHistoryHandler(engineFetch, sendJson, now = Date.now) {
       sendJson(res, 200, await entry.pending);
     } catch (error) {
       const invalid = /代码无效|market 必须/.test(String(error?.message));
-      sendJson(res, invalid ? 400 : 502, {ok:false, error:invalid ? error.message : '历史行情暂不可用，请稍后重试'});
+      sendJson(res, invalid ? 400 : 502, {ok:false, error:invalid ? error.message : '行情暂不可用，请稍后重试'});
     }
   };
 }

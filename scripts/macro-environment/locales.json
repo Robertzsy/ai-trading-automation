@@ -3,6 +3,10 @@
     "zh": "## 📰 宏观日报 | 昨日 {p0}（周{p1}）\n\n",
     "en": "## 📰 Daily macro briefing | Previous day {p0} ({p1})\n\n"
   },
+  "macro.rolling.briefing.p0": {
+    "zh": "## 📰 宏观日报｜截至 {p0}（北京时间）\n\n> 过去 24 小时的新闻\n\n",
+    "en": "## 📰 Macro briefing through {p0} (China Standard Time)\n\n> News from the past 24 hours\n\n"
+  },
   "macro.collected.p0.articles.high.p1.medium.p2.low.p3": {
     "zh": "> 📡 采集 {p0} 条新闻 | 🔴 高 {p1} | 🟡 中 {p2} | ⚪ 低 {p3}\n\n",
     "en": "> 📡 Collected {p0} articles | 🔴 High {p1} | 🟡 Medium {p2} | ⚪ Low {p3}\n\n"
@@ -26,6 +30,18 @@
   "macro.index.close.change": {
     "zh": "| 指数 | 收盘 | 涨跌幅 |\n",
     "en": "| Index | Close | Change |\n"
+  },
+  "macro.index.latest.change.time": {
+    "zh": "| 指数 | 最新价 | 涨跌幅 | 行情时间（北京时间） |\n",
+    "en": "| Index | Latest price | Change | Quote time (China Standard Time) |\n"
+  },
+  "macro.previous.quote": {
+    "zh": "（沿用）",
+    "en": " (carried forward)"
+  },
+  "macro.indices.unavailable": {
+    "zh": "> 本次未取得指数行情。\n\n",
+    "en": "> Index quotes are unavailable for this refresh.\n\n"
   },
   "macro.top.5.sector.moves": {
     "zh": "**📈 板块涨跌 TOP5**\n\n",

@@ -32,6 +32,21 @@ def test_strategy_mandate_is_versioned_and_overlays_hard_limits(monkeypatch, tmp
     assert market["risk"]["max_drawdown_pct"] == -8
 
 
+@pytest.mark.parametrize("profile, share, cap_pct", [
+    ("conservative", 10, 0.30), ("neutral", 25, 1.25), ("aggressive", 40, 3.20),
+])
+def test_three_vote_size_follows_current_strategy(monkeypatch, tmp_path, profile, share, cap_pct):
+    path = tmp_path / "mandate.json"
+    monkeypatch.setattr(mandate, "MANDATE_FILE", path)
+    default = mandate.get_mandate()
+    assert default["profile"] == "neutral" and default["three_vote_size_pct"] == 25
+    # Older stored mandates cannot override the active preset's sizing rules.
+    path.write_text('{"profile":"' + profile + '","three_vote_size_pct":100}', encoding="utf-8")
+    for policy in (mandate.get_mandate(), mandate.set_mandate(profile)):
+        assert policy["three_vote_size_pct"] == share
+        assert policy["max_order_value_pct"] * share / 100 == pytest.approx(cap_pct)
+
+
 def test_total_position_limit_restricts_new_buy_capacity():
     result = build_orders(
         [{"symbol": "NEW", "action": "BUY", "target_weight": 0.2, "confidence": 0.9}],
