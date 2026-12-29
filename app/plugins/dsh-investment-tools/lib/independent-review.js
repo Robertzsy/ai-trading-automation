@@ -20,7 +20,7 @@ export function observationFacts(stock) {
 }
 export function quoteFacts(ctx, market) {
   if (!ctx) return null;
-  const result=keep(ctx,["price","time","windows","completed_bar"]);
+  const result=keep(ctx,["price","time","windows","completed_bar","strategy_entry"]);
   if (market?.price===ctx.price && !market.error) {
     Object.assign(result,keep(market,["price_vs","levels","atr","gap_direction","volume_ratio_20","volume_basis"]));
   }

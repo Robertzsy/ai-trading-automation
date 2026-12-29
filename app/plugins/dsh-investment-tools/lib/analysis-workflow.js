@@ -4,6 +4,7 @@ import { OPPORTUNITY_VERSION, opportunitySchemas, opportunityPacket, opportunity
 import { boundedScript, roleLimit, stageSample, researchSerial } from "./stock-serial.js";
 import { ROLE_TASKS, STUDY, studyInstructions, studyBallotInstructions, studySchemas, studyBallotIssues } from "./role-study.js";
 import { entryContext, entryReview, decisionDiagnostics, holdingContext, reviewHoldings } from "./round-review.js";
+import { SIX_US, strategyTask, strategyDecision, strategyScenarios } from "./strategy-entry.js";
 import {message,setInvocationLanguage} from "./copy.js";
 /** Fixed, DSH-native multi-role investment analysis workflow. */
 
@@ -939,7 +940,8 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           const forceRefresh = admission.analysis?.scheduled_slot && normalizedMarket === "us" && process.env.ATA_SERVER_MODE === "1";
           const screeningFresh = !forceRefresh && Boolean(screeningPayload?.cached && cachedScreening?.research_symbols && Number.isFinite(cachedAt) && (Date.now() - cachedAt) <= SCREENING_TTL_MS);
           if (!savedScreen && !screeningFresh) {
-            screeningPayload = await client.issue("run_screening", {market:normalizedMarket}, {requestedBy:"dsh-analysis-workflow",timeoutMs:300000});
+            const six = admission.analysis?.research_policy?.entry_policy===SIX_US;
+            screeningPayload = await client.issue("run_screening", {market:normalizedMarket,...(six?{strategy_cycle:cycleId}:{})}, {requestedBy:"dsh-analysis-workflow",timeoutMs:300000});
           }
           const screening = screeningPayload?.screening ?? screeningPayload;
           const selected = uniqueSymbols(screening?.research_symbols ?? screening?.audit?.research_symbols ?? []);
@@ -1003,6 +1005,9 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
         }
         const liveReview = runState.scheduled_slot && normalizedMarket==="us" && !readOnly && collectShared &&
           !researchBriefs && !policy && !uniformOutput;
+        const six = runState.research_policy?.entry_policy===SIX_US;
+        if (six && (!liveReview || !submit || !runState.submit || runState.label==="close"))
+          throw new Error("Six-strategy entries require scheduled US paper research");
         const schemas = opportunity ? opportunitySchemas(WORKFLOW_AGENT_SCHEMAS,runState.research_policy.plan_revision>=4) : planStudy ? planSchemas(WORKFLOW_AGENT_SCHEMAS) : study ? studySchemas(WORKFLOW_AGENT_SCHEMAS) :
           liveReview ? structuredClone(WORKFLOW_AGENT_SCHEMAS) : WORKFLOW_AGENT_SCHEMAS;
         // The four ballots share one schema in the clone. Keep manual and study contracts unchanged.
@@ -1011,12 +1016,18 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           entry_status: {type:"string",enum:["support","reserve","pending","veto"]},
           future_event_date: {type:"string"}
         });
+        if (six) {
+          schemas.trader.properties.strategy_effect={type:"string",enum:["neutral","reduce","invalidate"]};
+          schemas.trader.required.push("strategy_effect","entry_status","buy_veto");
+        }
         if (study || liveReview || planStudy) for (const schema of Object.values(schemas)) assertObjectJsonSchema(schema);
         const cachedScripts = planStudy ? planScripts(cacheWorkflowScripts(schemas),schemas,opportunity?checkedPlans:null) :
           !study && !liveReview ? baselineScripts : researchBriefs ? briefWorkflowScripts(schemas)
           : cacheWorkflowScripts(schemas, {singleBase:singleConversationBaseResearch});
         const audit = checkpoints.screening?.result ?? screeningAudit ?? runState.screening?.audit;
         const scheduledReview = runState.scheduled_slot && normalizedMarket === "us" && audit?.selection_version === 4;
+        if (six && (!scheduledReview || audit.strategy_screen?.version!==SIX_US ||
+          (targets.length && audit.quote_health?.blocked!==false))) throw new Error("Missing or blocked US strategy screen");
         if (audit?.quote_health?.blocked) warnings.push("行情覆盖不足，仅复核持仓 / Insufficient verified quotes, holdings only.");
         // Keep historical comparisons and the control arm on their frozen protocol.
         const independent = study || (opportunity && runState.research_policy.plan_revision>=4) ||
@@ -1096,6 +1107,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           else if (scheduledReview && liveReview) args.roleStudy = ROLE_TASKS;
           if (independent) {
             const tasks={...factTasks};
+            if (six) tasks.trader="核验策略对应的事件、财报、量价和数据异常，区分事实与假设。目标和失效价由程序提供。";
             if (opportunity) {
               // Keep plan schema requirements while dropping action examples on ballots.
               for (const id of ["research-manager","risk-manager"]) tasks[id]+=args.roleStudy[id];
@@ -1118,6 +1130,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           if (independent && !holdingsOnly && ["portfolio_draft","risk_review","final_decision"].includes(stage)) {
             args.voteInstructions=(args.voteInstructions??"")+ballotTask;
           }
+          if (six) args.voteInstructions=strategyTask;
           if (holdingsOnly && ["base_research","research_debate"].includes(stage)) {
             if (!checkpoints[stage]) checkCancellation(await saveRunState(client, "/api/analysis/runs/update", {
               cycle_id:cycleId,stage,event:"checkpoint",result:[],agents_started:0,
@@ -1317,7 +1330,8 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           };
         });
         const recommendations = [...actionable, ...observations];
-        const plans = planStudy ? complete.map(row=>blindInput(row,facts[row.symbol],
+        const plans = six ? strategyScenarios(research,entries,observationFacts) :
+          planStudy ? complete.map(row=>blindInput(row,facts[row.symbol],
           debate.find(d=>d.symbol===row.symbol)?.plans ?? [],independent)) :
           independent ? priceScenarios(research,entries,proposals,facts) : recommendations;
         const draft = await runStage("portfolio_draft",cachedScripts?.portfolio_draft ?? PORTFOLIO_SCRIPT,{portfolio,mandate,recommendations:plans,holdingReview},1);
@@ -1332,7 +1346,11 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           }
         });
         const english = runState.output_language === "en";
-        const reviewed = opportunity ? reviewOpportunities(complete.map(stock=>({stock,entries,mandate,english,
+        const reviewed = six ? complete.map(stock=>strategyDecision({stock,english,
+          candidate:audit.candidates.find(c=>c.symbol===stock.symbol),context:entries[stock.symbol],
+          layers:[actionable,draft.decisions,risk.manager.decisions,finalResult.decisions],
+          policy:runState.research_policy,held:!!holdings[stock.symbol]})) :
+          opportunity ? reviewOpportunities(complete.map(stock=>({stock,entries,mandate,english,
           facts:facts[stock.symbol],
           // Use the complete manager plan for enforcement, never the blind prompt projection.
           plans:debate.find(d=>d.symbol===stock.symbol)?.plans ?? [],sides:debate.find(d=>d.symbol===stock.symbol)?.sides,
@@ -1344,14 +1362,21 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
         const exits = reviewHoldings(positions, draft, risk, finalResult?.decisions, pctValue(mandate?.min_confidence,.60), english);
         const decisions = [
           ...exits.filter(row => row.action === "SELL"),
-          ...(entries && !planStudy ? reviewed.map(row => entryReview(row, entries[row.symbol], proposals.find(p => p.symbol === row.symbol), english, Boolean(scheduledReview && !readOnly), [draft.decisions,risk.manager.decisions,finalResult.decisions])) : reviewed),
+          ...(entries && !planStudy && !six ? reviewed.map(row => entryReview(row, entries[row.symbol], proposals.find(p => p.symbol === row.symbol), english, Boolean(scheduledReview && !readOnly), [draft.decisions,risk.manager.decisions,finalResult.decisions])) : reviewed),
           ...observations, ...skipped, ...exits.filter(row => row.action !== "SELL"),
         ];
         if (independent) for (const [i,row] of decisions.entries()) {
           if (entries?.[row.symbol]) decisions[i]=decisionDiagnostics(row,entries[row.symbol]);
         }
-        const reviewedResult = {...finalResult, decisions,
-          ...(scheduledReview || study || planStudy ? {raw_final_votes:finalResult.decisions, policy_version:planStudy ? versionTag : study ? STUDY : runState.research_policy?.version} : {})};
+        if (six) for (const row of observations) {
+          const plan=audit.candidates.find(c=>c.symbol===row.symbol)?.strategy_entry;
+          if (plan) row.strategy_entry={version:SIX_US,day:plan.day,arms:plan.signals.map(s=>s.arm),blocker:row.buy_consensus.first_blocker};
+        }
+        const summary = six ? (english?"Paper strategy decisions: ":"模拟策略决策 ")+
+          decisions.map(r=>r.symbol+" "+r.action).join(", ") : finalResult.summary;
+        const reviewedResult = {...finalResult, decisions, summary,
+          ...(six ? {model_review:finalResult.summary} : {}),
+          ...(scheduledReview || study || planStudy ? {raw_final_votes:finalResult.decisions, policy_version:six ? SIX_US : planStudy ? versionTag : study ? STUDY : runState.research_policy?.version} : {})};
         // Keep the raw final vote intact until ready is durable. A retry must never
         // take an already discounted probe as input and scale it a second time.
         // Persist the final decisions FIRST and enter ready_for_execution:
@@ -1373,7 +1398,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           // paper broker, and its execution receipt (same atomic write as
           // the account mutation) guarantees exactly-once fills; the bound
           // run is finalized by the engine.
-          const submitted = await submitReadyRun(client, readyRun, safeLabel, String(finalResult?.summary ?? message("workflow.full.multi.role.analysis.completed")).slice(0,1800));
+          const submitted = await submitReadyRun(client, readyRun, safeLabel, String(summary ?? message("workflow.full.multi.role.analysis.completed")).slice(0,1800));
           return {...summarize(submitted.run),decisions,warnings,execution:submitted.execution,base_research_success_ratio:successRatio,screening_note:screeningNote,symbols_source:symbolsSource,resumed:Object.keys(checkpoints).length>0};
         }
         // Manual rounds END at ready_for_execution: analysis is done, trading

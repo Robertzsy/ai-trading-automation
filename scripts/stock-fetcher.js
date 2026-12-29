@@ -930,7 +930,10 @@ async function main() {
       realtime,
       // The staged Agent graph needs enough bars to independently verify
       // medium-term trend, volatility and outcome reflections.
-      history: allData.slice(-60),
+      history: allData.slice(option === "--strategy" ? -65 : -60),
+      ...(option === "--strategy" && parsed.market === "us" ? {
+        adjusted_closes: Object.fromEntries(allData.map(b => [b.date, b.close])),
+      } : {}),
       indicators,
     };
     console.log(JSON.stringify(snapshot));

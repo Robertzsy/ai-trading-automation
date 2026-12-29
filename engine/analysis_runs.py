@@ -310,6 +310,11 @@ def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False,
             selected = get_mandate()
             run["research_policy"] = round_policy(market, cfg, selected)
             run["research_policy"]["role_template"] = run.get("research_study", "consensus-watch-v1")
+            from engine.server_mode import is_server_mode
+            if (scheduled_slot and run["submit"] and run["label"] != "close" and not run.get("research_study")
+                    and is_server_mode() and cfg.trading.get("mode") == "paper"):
+                from engine.strategy_lab.live import VERSION
+                run["research_policy"]["entry_policy"] = VERSION
             if run.get("research_study") == "roles-v2":
                 # Freeze the protocol at admission. Existing checkpoints keep their original schema.
                 # Opt in on admission only. Do not reinterpret v3 ballots after a restart.

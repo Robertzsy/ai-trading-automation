@@ -27,6 +27,7 @@ export function entryContext(symbol, packet, candidate) {
   const volume = completed.length === 21 && completed.every(b=>positive(b.volume))
     ? round(recent.volume*20/completed.slice(0,-1).reduce((sum,b)=>sum+b.volume,0)) : null;
   return {price, time:quote.time, windows, previous:prior ?? null,
+    ...(candidate?.strategy_entry ? {strategy_entry:candidate.strategy_entry} : {}),
     trigger_id:candidate?.trigger_id, active_plan:candidate?.watch_plan, exit_review:candidate?.exit_review,
     completed_bar:recent ? {date:recent.date,close:recent.close,volume_ratio_20:volume} : null,
     net_prior_ceiling:active ? netCeiling(target,stop) : null,

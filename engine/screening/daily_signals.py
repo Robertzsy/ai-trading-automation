@@ -160,7 +160,8 @@ def price_correlations(snapshots: Mapping[str, Any], symbols: Sequence[str]) -> 
 
 def rank_and_select(scored: Sequence[dict], daily: Mapping[str, Any], market: str, *, limit: int = 8,
                     history: Mapping[str, dict] | None = None, held: Sequence[str] = (),
-                    snapshots: Mapping[str, Any] | None = None, minimum_score: float | None = None, study=None) -> tuple[list[dict], list[dict]]:
+                    snapshots: Mapping[str, Any] | None = None, minimum_score: float | None = None, study=None,
+                    strategy=False) -> tuple[list[dict], list[dict]]:
     ranked = []
     for row in scored:
         base = row.get("quality_score", .55 * row.get("potential", 0) + .45 * row.get("score", 0))
@@ -170,7 +171,7 @@ def rank_and_select(scored: Sequence[dict], daily: Mapping[str, Any], market: st
     ranked.sort(key=lambda row: (-row["selection_score"], row["symbol"]))
     for i, row in enumerate(ranked):
         row.update(rank=i + 1, quant_rank=base_order[row["symbol"]], rank_change=base_order[row["symbol"]] - i - 1)
-    return select_ranked(ranked, snapshots or {}, limit, minimum_score, history, held, study)
+    return select_ranked(ranked, snapshots or {}, limit, minimum_score, history, held, study, strategy)
 
 
 def issuer(symbol):
@@ -180,7 +181,9 @@ def issuer(symbol):
     return symbol
 
 
-def select_ranked(ranked, snapshots, limit, minimum_score, history=None, held=(), study=None):
+def select_ranked(ranked, snapshots, limit, minimum_score, history=None, held=(), study=None, strategy=False):
+    if strategy:
+        from engine.strategy_lab.live import priority as strategy_priority
     candidates = ranked[:20]
     if history is not None:
         from engine.screening.rotation import rotation
@@ -200,11 +203,13 @@ def select_ranked(ranked, snapshots, limit, minimum_score, history=None, held=()
                 row["excluded_reason"] = "held_issuer"
             if row["symbol"] in held:
                 row["excluded_reason"] = "holding_review"
+            if strategy and not row.get("strategy_entry") and row["recheck_reason"] not in ("watch_crossed", "exit_recovered"):
+                row.setdefault("excluded_reason", "no_strategy_signal")
         def priority(row):
             return (row["recheck_reason"] in ("watch_crossed","exit_recovered"),
                     row["selection_score"] + row.get("study_bonus", 0) - row["repeat_penalty"], -row["rank"])
         eligible = sorted((row for row in ranked if not row.get("excluded_reason")), key=priority, reverse=True)
-        candidates = eligible[:20] + [row for row in ranked if row.get("excluded_reason")]
+        candidates = (eligible if strategy else eligible[:20]) + [row for row in ranked if row.get("excluded_reason")]
     remaining = [row for row in candidates if not row.get("excluded_reason")]
     correlations = price_correlations(snapshots, [row["symbol"] for row in remaining])
     selected = []
@@ -219,8 +224,11 @@ def select_ranked(ranked, snapshots, limit, minimum_score, history=None, held=()
             row["max_selected_correlation"] = round(rho, 4)
             row["diversity_penalty"] = max(min(12, penalty), row["correlation_penalty"])
             row["research_score"] = round(row["selection_score"] - row["diversity_penalty"], 2)
-        best = max(remaining, key=lambda row: (row.get("recheck_reason") in ("watch_crossed","exit_recovered"),
-                                              row["research_score"] + row.get("study_bonus", 0) - row.get("repeat_penalty", 0), -row["rank"]))
+        def preference(row):
+            novel, bonus = strategy_priority(row, selected) if strategy else (False, 0)
+            return (row.get("recheck_reason") in ("watch_crossed","exit_recovered"), novel,
+                    row["research_score"] + bonus + row.get("study_bonus", 0) - row.get("repeat_penalty", 0), -row["rank"])
+        best = max(remaining, key=preference)
         if minimum_score is not None and (best["research_score"] < minimum_score or best["quant_score"] < minimum_score):
             best["excluded_reason"] = "below_quality_floor"
             remaining.remove(best)

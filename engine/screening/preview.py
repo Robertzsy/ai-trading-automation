@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from engine.config import cfg
 
 
-def _snapshot_loader(symbols: Sequence[str], limit: int) -> tuple[Dict[str, Any], Dict[str, str]]:
+def _snapshot_loader(symbols: Sequence[str], limit: int, *, strategy=False) -> tuple[Dict[str, Any], Dict[str, str]]:
     """Fetch a snapshot for EVERY requested symbol, with ``limit`` workers.
 
     The second argument is the concurrency budget (``market_data_workers``),
@@ -30,7 +30,7 @@ def _snapshot_loader(symbols: Sequence[str], limit: int) -> tuple[Dict[str, Any]
 
     def load(symbol: str):
         try:
-            return symbol, fetcher.snapshot(symbol), None
+            return symbol, fetcher.snapshot(symbol, strategy=True) if strategy else fetcher.snapshot(symbol), None
         except Exception as exc:  # noqa: BLE001 - one failing symbol must not kill the run
             return symbol, None, str(exc)[:200]
 
@@ -51,6 +51,7 @@ def run_screening_preview(
     symbols: Optional[Sequence[str]] = None,
     now: Optional[datetime] = None,
     conditions: Optional[Sequence[Mapping[str, Any]]] = None,
+    strategy: bool = False,
 ) -> Dict[str, Any]:
     """Run a screening pass and return the dashboard-ready preview."""
     from engine.portfolio import account as account_store
@@ -72,7 +73,8 @@ def run_screening_preview(
         fallback_symbols=fallback,
         settings=dict(cfg.screening),
         autonomous_config=dict(cfg.autonomous),
-        snapshot_loader=_snapshot_loader,
+        snapshot_loader=(lambda codes, limit: _snapshot_loader(codes, limit, strategy=True)) if strategy else _snapshot_loader,
+        strategy=strategy,
         now=now,
         conditions=conditions,
     )
@@ -82,7 +84,7 @@ def run_screening_preview(
         "research_symbols": outcome.audit["research_symbols"],
         "candidate_symbols": outcome.audit["candidate_symbols"],
         "holding_symbols": held,
-        "snapshots": outcome.snapshots,
+        "snapshots": {} if strategy else outcome.snapshots,
         "market_data_errors": outcome.market_data_errors,
         "audit": outcome.audit,
         "generated_at": now.isoformat(timespec="seconds"),

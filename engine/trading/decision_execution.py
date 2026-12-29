@@ -414,6 +414,23 @@ def submit_decisions(
     # A missing mark blocks new exposure; current held quotes may still
     # generate protective exits. Never manufacture a closed-session fill.
     invalid_entries = {}
+    strategy_arms = {}
+    if ((bound_run or {}).get("research_policy") or {}).get("entry_policy"):
+        from engine.strategy_lab.live import VERSION, check_buy
+        for d in normalized_decisions:
+            if d["action"] != "BUY":
+                continue
+            symbol = d["symbol"]
+            try:
+                if (not live or closed or bound_run["research_policy"]["entry_policy"] != VERSION
+                        or symbol in strategy_arms):
+                    raise ValueError("not an eligible US session")
+                item, = [v for v in bound_run["decisions"] if v["symbol"] == symbol and v["action"] == "BUY"]
+                arms = check_buy(bound_run, item, current, prices[symbol], market_config["trading"], holdings)
+                strategy_arms[symbol] = arms
+                d["strategy_arms"] = arms
+            except (KeyError, IndexError, ValueError, TypeError, AttributeError, OverflowError):
+                invalid_entries[symbol] = "策略依据或最新入场条件失效，本股不买入"
     for item in (bound_run or {}).get("decisions", []):
         if item.get("action") == "BUY" and item.get("downside_stop") is not None:
             stop = item["downside_stop"]
@@ -437,7 +454,7 @@ def submit_decisions(
                     invalid_entries.setdefault(row["symbol"], reason)
     unpriced = set(holdings) - prices.keys()
     blocked = [d for d in normalized_decisions if d["symbol"] not in prices or
-               (d["action"] == "BUY" and (unpriced or d["symbol"] in invalid_entries))] if live else []
+               (d["action"] == "BUY" and (unpriced or d["symbol"] in invalid_entries))] if live or invalid_entries else []
     risk = {"orders": [], "rejected": [{"reason": "非交易时段，保留分析，不撮合、不延后执行"}]} if closed else build_orders(
         [d for d in normalized_decisions if d not in blocked],
         account=account_data,
@@ -454,6 +471,9 @@ def submit_decisions(
             risk["rejected"].append({"decision": decision, "reason": market_data_errors.get(
                 decision["symbol"], invalid_entries.get(decision["symbol"], "持仓行情不全，暂不增加仓位"))})
     progress("模拟撮合…")
+    for order in risk.get("orders", []):
+        if order.get("side") == "BUY" and order.get("symbol") in strategy_arms:
+            order["strategy_arms"] = strategy_arms[order["symbol"]]
     from engine.trading.broker import execute_orders
 
     execution = execute_orders(

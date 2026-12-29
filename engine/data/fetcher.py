@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -112,8 +114,64 @@ def _error_payload(symbol: str, exc: Exception, *, adjusted: Optional[bool]) -> 
     }
 
 
-def snapshot(symbol: str, *, timeout: int = 45) -> Dict[str, Any]:
-    payload = _run_node(["snapshot", symbol], timeout=timeout)
+def _us_fallback(symbol, quote, *, now, strategy, timeout):
+    """Rebuild a missing daily series, never substitute a cached live quote."""
+    from engine.paths import runtime_dir
+    from engine.strategy_lab.live import sessions
+    from engine.strategy_lab.signals import bar_ok
+    from engine.data.providers.indicators import compute_all_indicators
+
+    days = sessions(now)
+    if len(days) != 61 or not quote.get("price"):
+        return None
+
+    def checked(payload):
+        if payload.get("adjusted") is not True:
+            return None
+        bars = [b for b in payload["data"] if b["date"] <= days[-1]]
+        if ([b["date"] for b in bars[-61:]] != days or not all(map(bar_ok, bars[-61:]))):
+            return None
+        stamp = re.sub(r"\D", "", str(quote.get("time") or ""))[:8]
+        if stamp < days[-1].replace("-", ""):
+            return None
+        mark = quote.get("price" if stamp == days[-1].replace("-", "") else "prev_close")
+        if not mark or not abs(float(mark)/float(bars[-1]["close"])-1) <= .005:
+            return None
+        result = dict(realtime=quote, history=bars[-65 if strategy else -60:],
+                      indicators=compute_all_indicators(bars, quote), history_source=payload["source"])
+        if strategy:
+            result["adjusted_closes"] = {b["date"]: b["close"] for b in bars}
+        return result
+
+    try:
+        path = runtime_dir()/"strategy-prices-us"/(symbol+".json")
+        cached = json.loads(path.read_text(encoding="utf-8"))
+        if cached["symbol"] == symbol and cached["source"] == "akshare:sina":
+            result = checked(cached)
+            if result:
+                return result
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return checked(history(symbol, lookback=1023, timeout=min(15, timeout), strict_adjust=True))
+
+
+def snapshot(symbol: str, *, timeout: int = 45, strategy: bool = False) -> Dict[str, Any]:
+    from engine.server_mode import is_server_mode
+    server_us = is_server_mode() and re.fullmatch(r"[A-Z]{1,6}(?:\.[A-Z])?", symbol)
+    try:
+        payload = _run_node(["snapshot", symbol] + (["--strategy"] if strategy else []), timeout=timeout)
+    except (subprocess.TimeoutExpired, RuntimeError, ValueError):
+        if not server_us:
+            raise
+        payload = {"error": "US snapshot unavailable"}
+    if server_us and len(payload.get("history") or []) < (61 if strategy else 60):
+        try:
+            quote = payload.get("realtime") or realtime(symbol, timeout=min(timeout, 10))
+            recovered = _us_fallback(symbol, quote, now=datetime.now(timezone.utc), strategy=strategy, timeout=timeout)
+            if recovered:
+                payload = recovered
+        except Exception as exc:
+            logger.warning("US snapshot fallback unavailable %s: %s", symbol, type(exc).__name__)
     # The Node/Tencent snapshot frequently loses amount/PE (and derives a bogus
     # 52-week low). Fill those gaps from the optional keyed sources; a missing
     # key or quota leaves the payload untouched and records the gap instead.

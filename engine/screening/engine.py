@@ -549,6 +549,8 @@ def latest_screening(market: str, *, max_age_minutes: Optional[int] = None, now:
         except (OSError, json.JSONDecodeError):
             return None
     if for_research:
+        if payload.get("strategy_screen"):
+            return None  # Only the bound scheduled round can use this selection.
         if is_server_mode() and normalized == "us":
             from engine.screening.us_quotes import VERSION
             if (payload.get("quote_health", {}).get("version") != VERSION
@@ -738,6 +740,7 @@ def run_screening(
     autonomous_config: Mapping[str, Any],
     snapshot_loader: SnapshotLoader,
     now: datetime,
+    strategy: bool = False,
     conditions: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> ScreeningOutcome:
     market = str(market).strip().lower()
@@ -929,10 +932,18 @@ def run_screening(
         if fresh_us:
             from engine.screening.rotation import add_rechecks
             add_rechecks(scored, metadata, history, active, exits, snapshots, as_of)
+    strategy_audit = None
+    if strategy:
+        if not fresh_us or history is None:
+            raise ValueError("Six-strategy screen requires fresh US quotes")
+        from engine.strategy_lab.live import attach
+        strategy_audit = attach(scored, snapshots, as_of)
+        for snap in snapshots.values():
+            snap.pop("adjusted_closes", None)
     candidates, research = daily_signals.rank_and_select(
         scored, daily, market, snapshots=snapshots, limit=4 if is_server_mode() else 8,
         history=history, held=held,
-        minimum_score=55 if is_server_mode() else None)
+        minimum_score=55 if is_server_mode() else None, strategy=strategy)
     if feed.get("blocked"):
         research = []
         for row in candidates:
@@ -1009,6 +1020,8 @@ def run_screening(
     }
     if fresh_us:
         audit.update(quote_health=feed, selection_strategy=us_quotes.VERSION, exit_reviews=exits)
+    if strategy_audit:
+        audit.update(strategy_screen=strategy_audit, selection_strategy=strategy_audit["version"])
     if history is not None and market == "us":
         from engine.investment.mandate import get_mandate
         from engine.screening.comparison import comparison

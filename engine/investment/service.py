@@ -153,6 +153,17 @@ class InvestmentAgentService:
             market = normalize_market(command.payload.get("market"))
             from engine.screening.preview import run_screening_preview
 
+            cycle = command.payload.get("strategy_cycle")
+            if cycle:
+                from engine import analysis_runs
+                from engine.server_mode import is_server_mode
+                from engine.strategy_lab.live import VERSION
+                run = analysis_runs.get(cycle) or {}
+                if not (is_server_mode() and market == run.get("market") == "us" and run.get("scheduled_slot")
+                        and run.get("status") == "running" and run.get("submit") and not run.get("research_study")
+                        and run.get("research_policy", {}).get("entry_policy") == VERSION and cfg.trading.get("mode") == "paper"):
+                    raise ValueError("Strategy screening requires an active scheduled US paper round")
+                return {"ok": True, "market": market, "screening": run_screening_preview(market, strategy=True)}
             return {"ok": True, "market": market, "screening": run_screening_preview(market)}
         if command.command == InvestmentCommand.SUBMIT_DECISIONS:
             market = normalize_market(command.payload.get("market"))

@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh US strategy financial inputs before the regular session
+
+[Timer]
+OnCalendar=*-*-* 06:30:00 America/New_York
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

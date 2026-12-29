@@ -88,6 +88,64 @@ def _submit(market="cn", decisions=None, **kwargs):
     )
 
 
+def test_scheduled_six_strategy_submit_filters_stale_entries_and_attributes_fills(monkeypatch, tmp_path):
+    from engine import analysis_runs, validation
+    from engine.trading import broker
+    from engine.strategy_lab.live import VERSION
+    from engine.investment import mandate
+    import sqlite3
+    now = datetime(2026, 12, 29, 11, tzinfo=ZoneInfo("America/New_York"))
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+    monkeypatch.setenv("ATA_SERVER_MODE", "1")
+    monkeypatch.setattr(broker, "datetime", Clock)
+    monkeypatch.setattr(analysis_runs, "runtime_dir", lambda: tmp_path)
+    monkeypatch.setattr(mandate, "MANDATE_FILE", tmp_path/"mandate.json")
+    monkeypatch.setattr(decision_execution, "_now", lambda value=None: now)
+    monkeypatch.setattr("engine.trading.protection.protection_gap", lambda *a: False)
+    monkeypatch.setattr("engine.data.fetcher.realtime", lambda symbol, **kw: {"time":now.isoformat(),"price":100})
+    cfg = decision_execution.cfg
+    monkeypatch.setattr(cfg, "reload_if_changed", lambda: False)
+    monkeypatch.setattr(cfg, "market_config", lambda m: CN_CONFIG)
+    monkeypatch.setattr(cfg, "_data", dict(markets={"enable":["us"]},trading={"mode":"paper"},
+        schedule={"auto_rounds_enabled":True},autonomous=dict(enabled=True,auto_execute=True,
+        operation_mode="automatic",min_confidence=.6,max_order_value_pct=10)))
+    cycle="six-test"
+    symbols=["AAPL","MSFT"]
+    run=analysis_runs.start_or_resume(dict(market="us",label="0130",cycle_id=cycle,submit=True,
+        symbols=symbols, symbols_source="screening"),scheduled_slot=True)
+    assert run["research_policy"]["entry_policy"]==VERSION
+    audit=dict(strategy_screen=dict(version=VERSION,day="2026-12-28"),quote_health=dict(blocked=False),
+               research_symbols=symbols,candidates=[])
+    decisions=[]
+    for symbol in symbols:
+        day = "2026-12-28" if symbol=="AAPL" else "2026-12-24"
+        signals=[dict(arm="F",branch="improving_quality",strength=.7)]
+        plan=dict(version=VERSION,symbol=symbol,day=day,signals=signals,stop=97,target=106,reference=100)
+        audit["candidates"].append(dict(symbol=symbol,strategy_entry=plan,research_selected=True,
+                                         quant_score=70,research_score=70))
+        decisions.append(dict(symbol=symbol,action="BUY",confidence=.8,target_weight=.06,
+           downside_stop=97,upside_target=106,max_buy_price=100.4,reason="fixture",evidence_ids=["E"],
+           strategy_entry=dict(day=day,version=VERSION,signals=signals,arms=["F"])))
+    analysis_runs.update(dict(cycle_id=cycle,stage="screening",event="checkpoint",result=audit))
+    analysis_runs.update(dict(cycle_id=cycle,stage="final_decision",event="execution_ready",decisions=decisions))
+    def submit():
+        return _submit("us",decisions,idempotency_key=cycle,requested_by="dsh-analysis-workflow")
+    result=submit()
+    assert [f["code"] for f in result["fills"]]==["AAPL"],result["rejected"]
+    assert result["fills"][0]["strategy_arms"]==["F"]
+    assert result["rejected"][0]["decision"]["symbol"]=="MSFT"
+    assert submit()["duplicate"]
+    db=sqlite3.connect(":memory:")
+    db.row_factory=sqlite3.Row
+    db.executescript(validation.SCHEMA)
+    validation._fill(db,"us",result["fills"][0],receipt=cycle)
+    groups=validation._summary(db,now,{})["us_strategy_cohorts"]
+    assert [(g["arm"],g["records"],g["horizon"]) for g in groups]==[("F",1,h) for h in (1,5,20)]
+
+
 def test_submit_decisions_executes_paper_fill_and_writes_artifacts(tmp_path):
     result = _submit(note="手动周期测试")
 

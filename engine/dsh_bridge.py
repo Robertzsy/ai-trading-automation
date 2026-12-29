@@ -459,6 +459,11 @@ class DshBridgeRunner:
             # surface in the product session bar) while inheriting settings
             # and dev credentials from the user's home.
             internal = _internal_home(home)
+            if server and saved_run and saved_run.get("scheduled_slot"):
+                # DSH indexes every session projection in its home at startup.
+                # Reuse today's isolated home, never load months of old subagents.
+                # Durable rounds and retry checkpoints live in the engine.
+                internal = internal.parent / "scheduled-homes" / time.strftime("%Y-%m-%d")
             try:
                 _sync_internal_home(self.app_dir, Path(home), internal, file_credentials=file_credentials)
             except Exception as exc:  # noqa: BLE001 - stop before a stale profile can run

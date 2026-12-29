@@ -202,6 +202,11 @@ def execute_orders(
                         name = str((security_names or {}).get(symbol, raw_order.get("name", symbol))).strip() or symbol
                         holding = {"code": symbol, "name": name, "market": market, "lots": []}
                         holdings.append(holding)
+                    if not old_shares and raw_order.get("strategy_arms"):
+                        holding["strategy_arms"] = list(raw_order["strategy_arms"])
+                    elif old_shares and raw_order.get("strategy_arms") != holding.get("strategy_arms"):
+                        # An unrelated add makes later sales ambiguous.
+                        holding.pop("strategy_arms", None)
                     holding.update({
                         "shares": new_shares,
                         "quantity": new_shares,
@@ -251,6 +256,9 @@ def execute_orders(
                     "status": "filled",
                     "note": str(raw_order.get("reason", ""))[:500],
                 }
+                origin = raw_order if side == "BUY" else holding
+                if origin.get("strategy_arms"):
+                    fill["strategy_arms"] = list(origin["strategy_arms"])
                 history.append(fill)
                 fills.append(fill)
 

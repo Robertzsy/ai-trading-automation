@@ -185,7 +185,7 @@ async function harness(durable, { failStage, holdResults = false } = {}) {
     parent.ctx = createScope(ctx, parent).ctx; ctx.agents.enter(parent); ctx.agents.announce(parent);
     return {
       stats, maxConcurrentAgents,
-      run(symbols=targets) { return entrypoints.get("investment_analysis_workflow")({ market: "us", symbols, cycle_id: durable.state.cycle_id, submit: false }, { agent: parent }); },
+      run(symbols=targets) { return entrypoints.get("investment_analysis_workflow")({ market: "us", symbols, cycle_id: durable.state.cycle_id, submit: durable.state.submit }, { agent: parent }); },
       async waitForChildren(count) {
         let timeout;
         try {
@@ -211,6 +211,64 @@ async function autonomous(task) {
   try { await task(); }
   finally { for (const key of keys) if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key]; }
 }
+
+test("scheduled six-arm screen to paper command with four neutral WATCH opinions", {timeout:60000},()=>autonomous(async()=>{
+  const durable=durableRun(), symbol=targets[0];
+  const plan={version:"six-us-v1",day:"2026-12-21",symbol,reference:100,stop:97,target:106,vol:.02,
+    signals:[{arm:"E",strength:.8,branch:"industry_leader"}]};
+  Object.assign(durable.state,{scheduled_slot:true,submit:true,label:"0130",research_policy:{
+    entry_policy:plan.version,profile:"neutral",limits:{min_confidence:.6,single_stock_max_pct:8}
+  }});
+  const orig=durable.client.get, post=durable.client.post, commands=[];
+  durable.client.get=async path=>{
+    if (path.startsWith("/api/screening/")) return {};
+    if (path==="/api/config") return {config:{autonomous:{enabled:true,auto_execute:true}}};
+    if (path.startsWith("/api/portfolio/")) return {cash:100000,holdings:[],tradeHistory:[]};
+    if (path.startsWith("/api/market/snapshot")) return {ok:true,realtime:{time:"2026-12-22 11:00:00",price:100,prev_close:100}};
+    if (path.startsWith("/api/market/history")) return {ok:true,data:Array.from({length:21},(_,i)=>({
+      date:"2026-12-"+String(i+1).padStart(2,"0"),open:100,low:96,high:103,close:100,volume:1000}))};
+    return orig(path);
+  };
+  durable.client.post=async(path,body)=>{
+    if (path.endsWith("/complete")) return {analysis:{...durable.state,status:"completed"}};
+    if (body.event==="checkpoint" && body.stage==="screening") durable.state.checkpoints.screening={result:body.result};
+    return post(path,body);
+  };
+  durable.client.issue=async(command,payload)=>{
+    commands.push(command);
+    if (command==="run_screening") {
+      assert.equal(payload.strategy_cycle,durable.state.cycle_id);
+      return {screening:{audit:{selection_version:4,quote_health:{blocked:false},research_symbols:[symbol],
+        strategy_screen:{version:plan.version},candidates:[{symbol,strategy_entry:plan,research_selected:true,quant_score:75,research_score:72}]}}};
+    }
+    assert.equal(command,"submit_decisions");
+    assert.equal(payload.idempotency_key,durable.state.cycle_id);
+    assert.deepEqual(payload.decisions,durable.state.decisions);
+    return {status:"fixture",fills:[]};
+  };
+  durable.respond=(stage,raw,s,prompt)=>{
+    if (stage==="base_research") return {...raw,evidence:raw.evidence.map(e=>({...e,id:s+":"+raw.role+":1"}))};
+    if (!raw.decisions && !raw.action) return raw;
+    assert.match(prompt,/industry_leader/);
+    assert.match(prompt,/strategy_effect/);
+    const vote={symbol,action:"WATCH",target_weight:0,confidence:.6,reason:"No change",
+      entry_status:"reserve",strategy_effect:"neutral",buy_veto:false,evidence_ids:[symbol+":technical_analyst:1"]};
+    return raw.decisions?{...raw,decisions:[vote]}:vote;
+  };
+  const prev=process.env.ATA_SERVER_MODE;
+  process.env.ATA_SERVER_MODE="1";
+  const runtime=await harness(durable);
+  try {
+    const result=await runtime.run([]);
+    assert.deepEqual(commands,["run_screening","submit_decisions"]);
+    assert.equal(result.decisions[0].action,"BUY",JSON.stringify(result.decisions[0]));
+    assert.deepEqual(result.decisions[0].strategy_entry.arms,["E"]);
+    assert.equal(durable.archives.final_decision.raw_final_votes[0].action,"WATCH");
+  } finally {
+    await runtime.dispose();
+    if (prev===undefined) delete process.env.ATA_SERVER_MODE; else process.env.ATA_SERVER_MODE=prev;
+  }
+}));
 
 test("sparse production config + dedup: 8 targets complete preparation and five real PTC stages", { timeout: 60000 }, () => autonomous(async () => {
   const durable = durableRun(), runtime = await harness(durable);

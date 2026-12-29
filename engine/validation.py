@@ -71,6 +71,8 @@ def record_screening(audit: dict, prefetched: list[dict], scored: list[dict]) ->
             # Before diversity/repeat/issuer and capacity exclusions. Absence is not a negative label.
             qualified = quality >= 55 and round(quality + info.get("daily_adjustment", 0), 2) >= 55
         cohort.append({
+            "strategy_arms": factor.get("strategy_matches", []),
+            "strategy_reasons": factor.get("strategy_reasons", {}),
             "quality_floor_met": qualified, "trigger_id": factor.get("trigger_id"),
             "symbol": symbol, "name": info.get("name"), "scored": symbol in factors,
             "industry": rank.get("industry") or rank.get("sector") or info.get("industry") or info.get("sector"),
@@ -153,6 +155,7 @@ def _decisions(db, stage, event_id, market, at, rows, *, source):
         action = str(item.get("action") or "").upper()
         if action in ACTIONS:
             details = {key: item.get(key) for key in ("confidence", "target_weight", "reason")}
+            details["strategy_arms"] = item.get("strategy_arms") or item.get("strategy_entry", {}).get("arms", [])
             if source == "workflow" and isinstance(item.get("buy_consensus"), Mapping):
                 details["buy_consensus"] = item["buy_consensus"]
             _insert(db, stage, event_id, market, item.get("symbol"), action, at, {**details, "source": source})
@@ -172,6 +175,7 @@ def _fill(db, market, item, *, receipt=None, fallback_at=None, legacy_index=None
         identity = json.dumps([market, legacy_index, item], sort_keys=True, default=str).encode()
         event_id = hashlib.sha256(identity).hexdigest()
     details = {key: item.get(key) for key in ("price", "shares", "fees", "decision_id", "note")}
+    details["strategy_arms"] = item.get("strategy_arms", [])
     _insert(db, "paper_fill", event_id, market, symbol, action, item.get("date") or fallback_at,
             {**details, "receipt": receipt})
 
@@ -402,7 +406,19 @@ def _summary(db, checked_at, coverage):
         "WHERE o.stage='research' AND o.category='BUY' AND json_extract(o.details, '$.buy_consensus.votes') IN (3,4) "
         "GROUP BY o.market, profile, votes, h.horizon ORDER BY o.market, profile, votes, h.horizon"
     )]
+    # Multi-signal entries count once within each arm. These cohorts overlap.
+    by_strategy = [dict(row) for row in db.execute(
+        "WITH horizons(horizon) AS (VALUES (1),(5),(20)) "
+        "SELECT o.stage, o.category, a.value AS arm, h.horizon, count(*) AS records, "
+        "count(r.price_return) AS observed, round(avg(r.price_return),6) AS mean_price_return, "
+        "round(avg(r.excess_return),6) AS mean_excess_return, round(avg(r.hit),6) AS benchmark_direction_hit_rate "
+        "FROM observations o JOIN json_each(o.details,'$.strategy_arms') a CROSS JOIN horizons h "
+        "LEFT JOIN outcomes r ON r.observation_id=o.id AND r.horizon=h.horizon "
+        "WHERE o.market='us' AND a.value IN ('A','B','C','D','E','F') "
+        "GROUP BY o.stage,o.category,a.value,h.horizon ORDER BY o.stage,o.category,a.value,h.horizon"
+    )]
     return {
+        "us_strategy_cohorts": by_strategy,
         "research_buys_by_consensus": by_votes,
         "screening_by_version": versions,
         "checked_at": checked_at.isoformat(), "screening_rounds": db.execute("SELECT count(*) FROM screening_runs").fetchone()[0],
