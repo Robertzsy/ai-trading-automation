@@ -4,7 +4,7 @@ import { OPPORTUNITY_VERSION, opportunitySchemas, opportunityPacket, opportunity
 import { boundedScript, roleLimit, stageSample, researchSerial } from "./stock-serial.js";
 import { ROLE_TASKS, STUDY, studyInstructions, studyBallotInstructions, studySchemas, studyBallotIssues } from "./role-study.js";
 import { entryContext, entryReview, decisionDiagnostics, holdingContext, reviewHoldings } from "./round-review.js";
-import { SIX_US, strategyTask, strategyDecision, strategyScenarios } from "./strategy-entry.js";
+import { SIX_US, configureStrategySchema, strategyAgent, strategyTask, strategyDecision, strategyScenarios } from "./strategy-entry.js";
 import {message,setInvocationLanguage} from "./copy.js";
 /** Fixed, DSH-native multi-role investment analysis workflow. */
 
@@ -643,7 +643,10 @@ const roleInstruction = label => {
   if (args.roleStudy && !task && !args.allowUnmappedRole) throw new Error("Unknown research role: " + role);
   return [task, args.evidenceInstructions?.[role]].filter(Boolean).map(t=>"\\n"+t).join("");
 };
-const languageAgent = (prompt, options) => agent(prompt + roleInstruction(options.label) + (args.voteInstructions && (options.label.endsWith(":trader") || ["portfolio-draft","risk-manager","portfolio-manager"].includes(options.label)) ? "\\n" + args.voteInstructions : "") + (args.holdingReview ? "\\n" + args.holdingReview.instructions : "") + "\\n\\nOUTPUT LANGUAGE CONTRACT: " + (args.output_language === "en" ? "Write all generated prose fields (summary, claim, thesis, rebuttal, rationale, assessment, reason, risks, data_quality and explanations) in English. Use the same research, evidence and risk constraints. English prose budget: at most 700 words per base role (other role budgets remain unchanged)." : "使用简体中文填写所有新生成的自然语言字段。") + " Preserve JSON keys, tickers, actions, currencies, numerical values, evidence IDs, tool names and verbatim source quotes exactly. Never translate source titles or fabricate company names. This output-language rule takes precedence over prose-language examples in the role instructions.", options);
+const dispatchRole = ${args.strategyRoster
+  ? `(prompt, options) => (${strategyAgent.toString()})(agent, prompt, options, args.strategyRoster)`
+  : "(prompt, options) => agent(prompt, options)"};
+const languageAgent = (prompt, options) => dispatchRole(prompt + roleInstruction(options.label) + (args.voteInstructions && (options.label.endsWith(":trader") || ["portfolio-draft","risk-manager","portfolio-manager"].includes(options.label)) ? "\\n" + args.voteInstructions : "") + (args.holdingReview ? "\\n" + args.holdingReview.instructions : "") + "\\n\\nOUTPUT LANGUAGE CONTRACT: " + (args.output_language === "en" ? "Write all generated prose fields (summary, claim, thesis, rebuttal, rationale, assessment, reason, risks, data_quality and explanations) in English. Use the same research, evidence and risk constraints. English prose budget: at most 700 words per base role (other role budgets remain unchanged)." : "使用简体中文填写所有新生成的自然语言字段。") + " Preserve JSON keys, tickers, actions, currencies, numerical values, evidence IDs, tool names and verbatim source quotes exactly. Never translate source titles or fabricate company names. This output-language rule takes precedence over prose-language examples in the role instructions.", options);
 ` + script;
 
   if (process.env.ATA_SERVER_MODE === "1") {
@@ -1016,10 +1019,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           entry_status: {type:"string",enum:["support","reserve","pending","veto"]},
           future_event_date: {type:"string"}
         });
-        if (six) {
-          schemas.trader.properties.strategy_effect={type:"string",enum:["neutral","reduce","invalidate"]};
-          schemas.trader.required.push("strategy_effect","entry_status","buy_veto");
-        }
+        if (six) configureStrategySchema(schemas.trader);
         if (study || liveReview || planStudy) for (const schema of Object.values(schemas)) assertObjectJsonSchema(schema);
         const cachedScripts = planStudy ? planScripts(cacheWorkflowScripts(schemas),schemas,opportunity?checkedPlans:null) :
           !study && !liveReview ? baselineScripts : researchBriefs ? briefWorkflowScripts(schemas)
@@ -1130,7 +1130,18 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           if (independent && !holdingsOnly && ["portfolio_draft","risk_review","final_decision"].includes(stage)) {
             args.voteInstructions=(args.voteInstructions??"")+ballotTask;
           }
-          if (six) args.voteInstructions=strategyTask;
+          if (six && stage !== "base_research") {
+            args.voteInstructions = strategyTask;
+            const individual = stage === "research_debate";
+            const stocks = individual ? args.research : args.recommendations;
+            args.strategyRoster = {
+              candidates:stocks.map(stock => stock.symbol),
+              held:individual ? [] : positionSymbols,
+              ids:Object.fromEntries(stocks.map(stock => [stock.symbol, [...new Set(stock.analyses
+                .flatMap(a => a.evidence ?? []).filter(e => e?.source && e.claim && e.id).map(e => e.id))]])),
+            };
+            if (!individual) maxAgents++; // one bounded follow-up for this manager only
+          }
           if (holdingsOnly && ["base_research","research_debate"].includes(stage)) {
             if (!checkpoints[stage]) checkCancellation(await saveRunState(client, "/api/analysis/runs/update", {
               cycle_id:cycleId,stage,event:"checkpoint",result:[],agents_started:0,
@@ -1340,12 +1351,20 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           // A missing response must not become an irreversible WATCH checkpoint.
           // An explicit HOLD/WATCH or a round of evidence-only observations is valid.
           const required = holdingsOnly ? new Set(positionSymbols) : completeSymbols;
+          if (six && value.strategy_coverage) return; // unresolved symbols fail closed individually
           if (required.size && !value.decisions.some(row => required.has(row?.symbol)
               && ["BUY","SELL","HOLD","WATCH"].includes(row.action))) {
             throw new Error(message("workflow.required.stage.roles.returned.incomplete.results") + "final_decision");
           }
         });
         const english = runState.output_language === "en";
+        if (six) {
+          for (const [name, result] of [["portfolio_draft",draft],["risk_review",risk.manager],["final_decision",finalResult]]) {
+            const coverage = result.strategy_coverage;
+            if (coverage?.repaired.length) warnings.push(name + (english ? " retried missing votes for " : " 已补齐意见 ") + coverage.repaired.join(", "));
+            if (coverage?.missing.length) warnings.push(name + (english ? " incomplete votes, no trade for " : " 复核意见缺失或重复，不交易 ") + coverage.missing.join(", "));
+          }
+        }
         const reviewed = six ? complete.map(stock=>strategyDecision({stock,english,
           candidate:audit.candidates.find(c=>c.symbol===stock.symbol),context:entries[stock.symbol],
           layers:[actionable,draft.decisions,risk.manager.decisions,finalResult.decisions],

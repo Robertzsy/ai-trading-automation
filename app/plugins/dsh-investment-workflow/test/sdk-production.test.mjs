@@ -220,10 +220,11 @@ test("scheduled six-arm screen to paper command with four neutral WATCH opinions
     entry_policy:plan.version,profile:"neutral",limits:{min_confidence:.6,single_stock_max_pct:8}
   }});
   const orig=durable.client.get, post=durable.client.post, commands=[];
+  const retries=[];
   durable.client.get=async path=>{
     if (path.startsWith("/api/screening/")) return {};
     if (path==="/api/config") return {config:{autonomous:{enabled:true,auto_execute:true}}};
-    if (path.startsWith("/api/portfolio/")) return {cash:100000,holdings:[],tradeHistory:[]};
+    if (path.startsWith("/api/portfolio/")) return {cash:100000,holdings:[{code:"KEPT",shares:10,costPrice:98}],tradeHistory:[]};
     if (path.startsWith("/api/market/snapshot")) return {ok:true,realtime:{time:"2026-12-22 11:00:00",price:100,prev_close:100}};
     if (path.startsWith("/api/market/history")) return {ok:true,data:Array.from({length:21},(_,i)=>({
       date:"2026-12-"+String(i+1).padStart(2,"0"),open:100,low:96,high:103,close:100,volume:1000}))};
@@ -251,9 +252,19 @@ test("scheduled six-arm screen to paper command with four neutral WATCH opinions
     if (!raw.decisions && !raw.action) return raw;
     assert.match(prompt,/industry_leader/);
     assert.match(prompt,/strategy_effect/);
+    const sample=raw.decisions?.[0] ?? raw;
+    assert.ok("watch_note" in sample && "entry_status" in sample);
+    for (const name of ["buy_veto","advisory_only","prerequisite"]) assert.ok(!(name in sample));
     const vote={symbol,action:"WATCH",target_weight:0,confidence:.6,reason:"No change",
-      entry_status:"reserve",strategy_effect:"neutral",buy_veto:false,evidence_ids:[symbol+":technical_analyst:1"]};
-    return raw.decisions?{...raw,decisions:[vote]}:vote;
+      entry_status:"reserve",strategy_effect:"neutral",watch_note:"Prefer additional volume",
+      evidence_ids:[symbol+":technical_analyst:1"]};
+    if (!raw.decisions) return vote;
+    const held={...vote,symbol:"KEPT",action:"HOLD",evidence_ids:[]};
+    if (stage==="portfolio_draft") return {...raw,decisions:[held,vote]};
+    if (!prompt.includes("只补答以下缺项")) return {...raw,decisions:[held]};
+    retries.push(stage);
+    assert.ok(prompt.includes('新候选 ["'+symbol+'"]，原持仓 []'));
+    return {...raw,decisions:[vote]};
   };
   const prev=process.env.ATA_SERVER_MODE;
   process.env.ATA_SERVER_MODE="1";
@@ -261,6 +272,9 @@ test("scheduled six-arm screen to paper command with four neutral WATCH opinions
   try {
     const result=await runtime.run([]);
     assert.deepEqual(commands,["run_screening","submit_decisions"]);
+    assert.deepEqual(retries,["risk_review","final_decision"]);
+    assert.equal(result.decisions.find(r=>r.symbol==="KEPT").action,"HOLD");
+    assert.equal(result.warnings.filter(w=>w.includes("retried missing votes")).length,2);
     assert.equal(result.decisions[0].action,"BUY",JSON.stringify(result.decisions[0]));
     assert.deepEqual(result.decisions[0].strategy_entry.arms,["E"]);
     assert.equal(durable.archives.final_decision.raw_final_votes[0].action,"WATCH");

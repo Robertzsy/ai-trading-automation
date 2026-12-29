@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {SIX_US,strategyDecision} from "../../dsh-investment-tools/lib/strategy-entry.js";
+import {SIX_US,strategyAgent,strategyDecision} from "../../dsh-investment-tools/lib/strategy-entry.js";
 
 function input(profile="neutral") {
   const symbol="TEST", day="2026-12-28";
@@ -50,4 +50,72 @@ test("one material objection or a failed evidence/market check blocks this ticke
     assert.equal(result.action,"WATCH",String(change));
     assert.equal(result.target_weight,0);
   }
+});
+
+const roster={candidates:["IBM","DIS","ABBV","META"],held:["CSCO","APP","PLTR"],
+  ids:{IBM:["ibm-1"],DIS:[],ABBV:[],META:["meta-1"]}};
+const ballot=(symbol,action="WATCH",entry_status="reserve")=>({
+  symbol,action,entry_status,strategy_effect:"neutral",watch_note:"等待更好的观察点",
+  evidence_ids:["technical"],reason:"reviewed",confidence:.8,target_weight:0
+});
+
+test("recover only missing names, keep original veto and never accept an unsolicited replacement",async()=>{
+  for (const label of ["portfolio-draft","risk-manager","portfolio-manager"]) {
+    const prompts=[];
+    const result=await strategyAgent(async prompt=>{
+      prompts.push(prompt);
+      return prompts.length===1 ? {summary:"original",decisions:[
+        ballot("IBM","WATCH","veto"),...roster.held.map(s=>ballot(s,"HOLD")),ballot("EXTRA")]} :
+        {summary:"retry",decisions:roster.candidates.map(s=>ballot(s))};
+    },"review",{label},roster);
+    assert.equal(prompts.length,2);
+    assert.match(prompts[0],/共 7 条/);
+    assert.match(prompts[1],/新候选 \["DIS","ABBV","META"\]，原持仓 \[\]/);
+    assert.doesNotMatch(prompts[1],/ibm-1/);
+    assert.equal(result.summary,"original");
+    assert.deepEqual(result.decisions.map(v=>v.symbol),[...roster.candidates,...roster.held]);
+    assert.deepEqual(result.strategy_coverage.repaired,roster.candidates.slice(1));
+    assert.equal(result.decisions[0].buy_veto,true);
+    assert.equal(result.decisions[1].buy_veto,false);
+  }
+});
+
+test("one retry maximum, no inferred votes for missing, repeated or contradictory names",async()=>{
+  let calls=0;
+  const result=await strategyAgent(async()=>++calls===1 ?
+    {decisions:[ballot("IBM"),ballot("IBM","WATCH","veto"),ballot("APP","SELL","pending")]} :
+    {decisions:[ballot("META"),ballot("META"),ballot("DIS")]},
+    "review",{label:"risk-manager"},roster);
+  assert.equal(calls,2);
+  assert.deepEqual(result.strategy_coverage.duplicates,["IBM","META"]);
+  assert.deepEqual(result.strategy_coverage.missing,["IBM","ABBV","META","CSCO","PLTR"]);
+  assert.deepEqual(result.decisions.map(x=>x.symbol),["DIS","APP"]);
+  assert.equal(result.decisions[1].advisory_only,true);
+  const args=input();
+  args.layers[2]=[];
+  assert.equal(strategyDecision(args).buy_consensus.first_blocker,"incomplete_review");
+});
+
+test("soft observations do not block, true conditions and conflicting old fields still block", async()=>{
+  for(const [fields,expected] of [
+    [{watch_note:"prefer a dip"},"BUY"],[{entry_status:"pending"},"WATCH"],
+    [{entry_status:"veto"},"WATCH"],[{strategy_effect:"invalidate"},"WATCH"],
+    [{advisory_only:true},"WATCH"],[{prerequisite:"await announcement"},"WATCH"],
+    [{buy_veto:true},"WATCH"],[{future_event_date:"2025-01-01"},"WATCH"]
+  ]){
+    const args=input();
+    const adapted=await strategyAgent(async()=>({...ballot("TEST"),...fields}),"review",
+      {label:"TEST:trader"},{candidates:["TEST"],held:[],ids:{TEST:["technical"]}});
+    args.layers[0]=[adapted];
+    assert.equal(strategyDecision(args).action,expected,JSON.stringify(fields));
+  }
+});
+
+test("a pending role identifies the unresolved condition in the final decision",()=>{
+  const args=input();
+  Object.assign(args.layers[2][0],{entry_status:"pending",buy_veto:true,reason:"财报口径冲突待核验"});
+  const row=strategyDecision(args);
+  assert.equal(row.action,"WATCH");
+  assert.equal(row.buy_consensus.blocked_by,"risk");
+  assert.match(row.reason,/风险复核.*财报口径冲突待核验/);
 });

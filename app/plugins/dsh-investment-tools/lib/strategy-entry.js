@@ -6,7 +6,72 @@ const finite = Number.isFinite;
 const clamp = n=>Math.max(0, Math.min(1,n));
 const round = n=>Math.round(n*1e6)/1e6;
 
-export const strategyTask = "美股模拟账户。strategy_entry 是上一完整交易日数据生成的待验证假设。A 回撤修复，B 趋势，C 财报，D 估值，E 行业，F 质量。程序计算价格、收益风险和仓位。请针对本股核查已披露财报、事件、异常波动、时效和数据冲突。区分事实与假设。给出你的独立 action，普通观望填 entry_status=reserve、buy_veto=false。action 不作为买入票。用 strategy_effect 标注有依据的修正（neutral 无实质修正、reduce 减仓、invalidate 假设失效），每股引用本股真实 evidence_ids 并写明事实。必要前提尚未满足填 pending 和 prerequisite，明确否决用 veto。不要用泛泛的不确定性替代证据。原持仓仅复核 HOLD 或 SELL。";
+export const strategyTask = `美股模拟账户。strategy_entry 是上一完整交易日数据生成的待验证假设。A 回撤修复、B 趋势、C 财报、D 估值、E 行业轮动、F 质量改善。程序计算价格、盈亏比、仓位并检查硬风控。
+对每只新候选独立核查已披露财报、事件、异常波动、时效和数据冲突。引用该股已有 evidence_ids，不得跨股借用或自创。reason 写明事实与判断。action 是独立意见，未持有时用 BUY 或 WATCH，target_weight 填 0 留给程序计算。
+entry_status 只选一个。support 表示支持入场。reserve 表示个人倾向观望但没有必须先解决的障碍，可选的后续观察点写入 watch_note。pending 表示有尚未满足的必要前提，在 reason 写清依据和解除条件。veto 表示明确反对，写清具体反证。区分偏好的更优价格与入场必要条件，不能将所有策略统一附加放量突破要求。
+strategy_effect 填 neutral（没有实质修正）、reduce（有事实支持的可控风险，缩小仓位）或 invalidate（假设失效，配合 veto）。不能把明确阻碍写成普通观望。原持仓单独复核，HOLD 配 reserve，只有当前明确建议减仓或清仓才用 SELL 配 support。`;
+
+// The cloned trader schema is also the item schema for the three managers.
+// A role supplies one disposition. Only the adapter derives the legacy veto.
+export function configureStrategySchema(schema) {
+  const fields = schema.properties;
+  const keep = [...schema.required, "entry_status", "future_event_date"];
+  schema.properties = Object.fromEntries(keep.map(key => [key, fields[key]]));
+  schema.properties.strategy_effect = {type:"string", enum:["neutral","reduce","invalidate"]};
+  schema.properties.watch_note = {type:"string"};
+  schema.required.push("strategy_effect", "entry_status");
+}
+
+// Serialized into the isolated workflow worker. Do not reference module scope.
+export async function strategyAgent(ask, prompt, options, roster) {
+  const label = options.label;
+  const single = label.endsWith(":trader");
+  if (!single && !["portfolio-draft","risk-manager","portfolio-manager"].includes(label))
+    return ask(prompt, options);
+  const candidates = single ? [label.split(":")[0]] : roster.candidates;
+  const held = single ? [] : roster.held;
+  const required = [...candidates, ...held];
+  const collect = async (symbols, retry) => {
+    const rows = symbols.filter(s => candidates.includes(s));
+    const positions = symbols.filter(s => held.includes(s));
+    const ids = rows.map(s => [s, roster.ids[s] ?? []]);
+    const instruction = single ? "只返回本股的一条意见。" :
+      (retry ? "只补答以下缺项，已完成的股票不用重答。" : "逐股返回完整清单，持仓与新候选都要覆盖。") +
+      "新候选 " + JSON.stringify(rows) + "，原持仓 " + JSON.stringify(positions) +
+      "。decisions 共 " + symbols.length + " 条，每个代码恰好一条，不得另加标的。";
+    return ask(prompt + "\n" + instruction + " 新候选可引用的本股证据 ID " + JSON.stringify(ids), options);
+  };
+  const adapt = row => {
+    const blocked = !["support","reserve"].includes(row.entry_status) ||
+      row.strategy_effect === "invalidate" || row.buy_veto === true || row.advisory_only === true ||
+      row.forced_deployment === true || Boolean(row.prerequisite?.trim());
+    const vote = {...row, buy_veto:blocked};
+    if (held.includes(row.symbol) && row.action === "SELL" && (blocked || row.entry_status !== "support"))
+      vote.advisory_only = true;
+    return vote;
+  };
+  const first = await collect(required, false);
+  if (single) return first && adapt(first);
+  const accepted = new Map();
+  const duplicates = [];
+  const merge = (response, requested) => {
+    for (const symbol of requested) {
+      const rows = (response?.decisions ?? []).filter(r => r?.symbol === symbol);
+      if (rows.length > 1) duplicates.push(symbol);
+      if (rows.length === 1 && (held.includes(symbol) ? ["HOLD","SELL"] : ["BUY","WATCH","SELL","HOLD"]).includes(rows[0].action))
+        accepted.set(symbol, adapt(rows[0]));
+    }
+  };
+  merge(first, required);
+  // A duplicate may hide a veto. Never choose one, or replace an existing vote.
+  const requested = required.filter(s => !accepted.has(s) && !duplicates.includes(s));
+  const second = requested.length ? await collect(requested, true) : null;
+  if (!first && !second) return null;
+  merge(second, requested);
+  const missing = required.filter(s => !accepted.has(s));
+  return {...(first ?? second), decisions:required.filter(s => accepted.has(s)).map(s => accepted.get(s)),
+    strategy_coverage:{requested, missing, duplicates, repaired:requested.filter(s => accepted.has(s))}};
+}
 
 export function strategyScenarios(research, entries, observations) {
   return research.map(stock=>{
@@ -25,10 +90,12 @@ export function strategyDecision({stock, candidate, context, layers, policy, hel
   const meta={version:SIX_US, arms, day:plan?.day, signals, industry:plan?.industry, profile:policy.profile};
   const chain=layers.map(rows=>rows.filter(r=>r.symbol===symbol));
   const views=chain.map(rows=>rows[0]);
+  const roles = ["trader","draft","risk","final"];
+  const roleNames = english ? roles : ["个股交易员","组合草案","风险复核","最终决策"];
   const review={source:SIX_US,profile:policy.profile, votes:null,
-    actions:Object.fromEntries(["trader","draft","risk","final"].map((key,i)=>[key, views[i]?.action]))};
+    actions:Object.fromEntries(roles.map((key,i)=>[key, views[i]?.action]))};
   const watch=(code,why)=>({symbol, action:"WATCH", target_weight:0, confidence:0,
-    reason:english ? "Strategy review: "+code : "策略复核观望。"+why, evidence_ids:meta.evidence_ids??[],
+    reason:english ? "Strategy review: "+code+(review.blocked_by ? " ("+review.blocked_by+")" : "") : "策略复核观望。"+why, evidence_ids:meta.evidence_ids??[],
     strategy_entry:{...meta,blocker:code}, buy_consensus:{...review,first_blocker:code,blockers:[code]}});
   if (!plan || plan.symbol!==symbol || plan.version!==SIX_US || !signals.length || new Set(arms).size!==arms.length ||
       signals.some(s=>!Object.hasOwn(names,s.arm) || !finite(s.strength) || clamp(s.strength)!==s.strength))
@@ -51,9 +118,16 @@ export function strategyDecision({stock, candidate, context, layers, policy, hel
       cited.some(v=>!Array.isArray(v.evidence_ids) || v.evidence_ids.some(id=>!ids.has(id))))
     return watch("invalid_evidence","缺少可核验的本股证据。");
   meta.evidence_ids=[...new Set(cited.flatMap(v=>v.evidence_ids))].slice(0,30);
-  if (views.some(v=>v.action==="SELL" || v.buy_veto || v.advisory_only || v.forced_deployment ||
-      v.strategy_effect==="invalidate" || ["pending","veto"].includes(v.entry_status) || v.prerequisite?.trim()))
-    return watch("contraindication","存在明确反证、否决或未满足的必要条件。");
+  const index = views.findIndex(v=>v.action==="SELL" || v.buy_veto || v.advisory_only || v.forced_deployment ||
+      v.strategy_effect==="invalidate" || ["pending","veto"].includes(v.entry_status) || v.prerequisite?.trim());
+  if (index !== -1) {
+    const objection = views[index];
+    review.blocked_by = roles[index];
+    review.blocked_reason = String(objection.prerequisite || objection.reason || "").trim().slice(0,350);
+    const cause = objection.entry_status==="pending" || objection.prerequisite?.trim()
+      ? "必要条件未满足" : objection.advisory_only ? "意见仅供参考" : "未通过入场复核";
+    return watch("contraindication",roleNames[index]+"认为"+cause+"。"+review.blocked_reason);
+  }
   if (views.some(v=>!["neutral","reduce"].includes(v.strategy_effect) ||
       !["support","reserve"].includes(v.entry_status) || v.buy_veto!==false))
     return watch("missing_assessment","缺少策略证据复核。");
