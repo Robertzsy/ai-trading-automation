@@ -517,6 +517,34 @@ def _price_scenarios(row, english):
     return [text]
 
 
+def _strategy_scores(rows, english):
+    scored = [(row.get("symbol"), row["buy_consensus"].get("scorecard")) for row in rows]
+    scored = [(symbol, card) for symbol, card in scored if isinstance(card, Mapping)]
+    if not scored:
+        return []
+    labels = {"bullish": "偏多", "neutral": "中性", "bearish": "偏空", "unknown": "未知"}
+    keys = ("growth", "earnings_quality", "valuation", "trend", "volume_price", "events")
+    lines = [
+        "### Research scores (0–10)" if english else "### 研究评分（0–10 分）", "",
+        ("Mean of at least three available dimensions. Below 4.5 is bearish, above 5.5 bullish. "
+         "Sentiment is separate. A dash indicates missing data. Scores are not probabilities."
+         if english else "六项中至少三项有依据时计算等权均分。低于 4.5 偏空，高于 5.5 偏多，其余为中性。"
+         "情绪单列，缺项显示为 —。分数不代表胜率。"), "",
+        ("| Symbol | Growth | Earnings quality | Valuation | Trend | Price & volume | Events | Coverage | Mean | Bias | Sentiment |"
+         if english else "| 标的 | 增长 | 盈利质量 | 估值 | 趋势 | 量价 | 事件 | 覆盖 | 均分 | 方向 | 情绪 |"),
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
+    ]
+    for symbol, card in scored:
+        scores = card["scores"] if isinstance(card.get("scores"), Mapping) else {}
+        direction = card.get("stance", "unknown")
+        mean = card.get("overall_score")
+        values = [_safe(scores.get(k)) or "—" for k in keys]
+        values.extend([f"{_safe(card.get('coverage'))}/6", f"{mean:.2f}" if isinstance(mean, (int, float)) else "—",
+                       _safe(direction if english else labels.get(direction, "未知")), _safe(card.get("sentiment")) or "—"])
+        lines.append("| " + " | ".join([_safe(symbol), *values]) + " |")
+    return lines + [""]
+
+
 def ballot_section(run):
     """Describe the proposal separately from approved size and actual fills."""
     english = current_language() == "en"
@@ -554,20 +582,34 @@ def ballot_section(run):
             lines.append(f"- {_safe(d.get('symbol'))} · {_safe(text)} · {_safe(d.get('reason'))}")
     if not rows:
         return lines
-    lines.extend(["| Symbol | Trader / Draft / Risk / Final | BUY | Research weight | Blockers |" if english else
-                  "| 标的 | 交易员 / 组合 / 风险 / 最终 | 买入票 | 复核目标仓位 | 阻挡原因（首项在前） |",
+    lines.extend(_strategy_scores(rows, english))
+    intents = any(row["buy_consensus"].get("intents") for row in rows)
+    if intents:
+        lines.extend(["### Model opinions and program decision" if english else "### 模型意见与程序决定", "",
+                      ("A probe halves the baseline once. Deferring permits quant entry. A wait or veto blocks this symbol."
+                       if english else "试探按基准仓位减半一次。交由量化表示允许程序独立判断。等待或否决会阻止本股本轮入场。"), ""])
+    column = ("Program" if english else "程序决定") if intents else ("BUY" if english else "买入票")
+    lines.extend([f"| Symbol | Trader / Draft / Risk / Final | {column} | Research weight | Blockers |" if english else
+                  f"| 标的 | 交易员 / 组合 / 风险 / 最终 | {column} | 复核目标仓位 | 阻挡原因（首项在前） |",
                   "|---|---|---:|---:|---|"])
     names = _blocker_labels()
+    intent_labels = {"normal":"正常买入", "probe":"试探", "reserve":"交由量化", "wait":"等待", "veto":"否决"}
     for row in rows:
         c = row["buy_consensus"]
         votes = f"{c['votes']}/4" if c.get("votes") is not None else "—"
-        actions = " / ".join(_safe(c.get("actions", {}).get(key)) or "—" for key in ("trader","draft","risk","final"))
+        decision = _safe(row.get("action")) if intents else votes
+        opinions = []
+        for key in ("trader","draft","risk","final"):
+            intent = (c.get("intents") or {}).get(key)
+            value = (intent if english else intent_labels.get(intent)) or c.get("actions", {}).get(key)
+            opinions.append(_safe(value) or "—")
+        actions = " / ".join(opinions)
         reasons = ", ".join(_safe(k if english else names.get(k,k)) for k in c.get("blockers", []))
         weight = f"{row['target_weight']:.2%}" if row.get("action") == "BUY" else "—"
         symbol = _safe(row["symbol"])
         if row.get("plan_id"):
             symbol += " · " + _safe(row["plan_id"])
-        lines.append(f"| {symbol} | {actions} | {votes} | {weight} | {reasons or '—'} |")
+        lines.append(f"| {symbol} | {actions} | {decision} | {weight} | {reasons or '—'} |")
     details = []
     for row in rows:
         review = row.get("entry_review") or {}

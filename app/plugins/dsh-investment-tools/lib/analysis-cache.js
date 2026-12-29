@@ -100,8 +100,9 @@ export async function collectResearchPackets(ctx, client, symbols, market, { mem
   return packets;
 }
 
-export function cacheWorkflowScripts(schemas, { researchRoles = false, singleBase = false } = {}) {
-  const rules = researchRoles ? EXPERIMENTAL_SHARED_RULES : SHARED_RULES;
+export function cacheWorkflowScripts(schemas, { researchRoles = false, singleBase = false, scoredRoles } = {}) {
+  const shared = researchRoles ? EXPERIMENTAL_SHARED_RULES : SHARED_RULES;
+  const rules = scoredRoles ? shared.replace("先用 3–5 句给出结论","用简短事实说明判断") : shared;
   const helpers = `const json = ${contextJson.toString()};
 const common = ${JSON.stringify(rules)};
 const project = ${projectResearchPacket.toString()};
@@ -158,7 +159,8 @@ const materialFor = (packet, role) => {
 `;
   const combinedSchema = {
     type: "object", additionalProperties: false,
-    properties: { symbol: { type: "string" }, analyses: { type: "array", items: schemas.baseResearch } },
+    properties: { symbol: { type: "string" }, analyses: { type: "array",
+      items: scoredRoles ? {oneOf:Object.values(scoredRoles)} : schemas.baseResearch } },
     required: ["symbol", "analyses"],
   };
   const singleScript = singleBase ? helpers + `
@@ -175,12 +177,13 @@ return rows.filter(Boolean);
     ...(singleScript ? { base_research_single: singleScript } : {}),
     base_research: helpers + `
 const schema = ${JSON.stringify(schemas.baseResearch)};
+const roleSchemas = ${JSON.stringify(scoredRoles ?? {})};
 phase("基础研究");
 const rows = await pipeline(args.symbols, async (_previous, symbol) => {
   const analyses = await parallel(args.roles.map(role => async () => {
     try { return await agent(
     materialPrompt(args.research_roles ? project(args.packets[symbol], role) : materialFor(args.packets[symbol], role), "", "你是" + args.role_instructions[role] + "。role 字段必须为 " + role + "。只研究 " + symbol + "（" + args.market.toUpperCase() + "）。snapshot/history 来自行情引擎；fundamentals 来自 investment_fundamentals。基本面采用首个有效来源整包返回，主源有效时不得调用备用源或搜索已提供的财务数字；可选指标缺失只披露缺口。严格保留单位、币种、报告期、披露日期和原字段；不得把累计报告当单季，不得把每股现金流当总现金流。ETF 不套用公司营收利润指标。新闻已统一采集，article_id 是新闻条目标识，不是证据登记 id；" + (args.research_roles ? "summary_kind 区分搜索节选、未核验模型归纳和缺失摘要，相关性尚待核验；不得把模型归纳当成已读原文。" : "仅包含搜索节选且相关性尚待核验。") + "共享新闻只是检索起点，不代表事件覆盖完整。新闻/情绪角色还应按各自职责所有联网搜索必须先调用 investment_web_search（参数必须含 query/symbol/market，优先逐字使用 research_plan 中的 canonical queries）；只有 investment_web_search 返回错误时才允许调用 web_search 回退，禁止直接调用 web_search。按 research_plan 核实与当前标的有关的关键事实；已有材料可直接复用，不为凑证据数量检索。核验来源、日期、标的相关性；共享资料足以回答时无需另做独立检索。允许核验原文、调查不同事件和保留反方证据；未知日期不能当近期事实，背景报道不能当新事件。每条证据给出登记 id、标题、来源 URL 或投资工具名称、以及支持的事实；当前数据优先于历史记忆。"),
-    { label: symbol + ":" + role, phase: "基础研究", schema }
+    { label: symbol + ":" + role, phase: "基础研究", schema:roleSchemas[role] ?? schema }
     ); } catch { return null; }
   }));
   const usable = analyses.filter(Boolean);

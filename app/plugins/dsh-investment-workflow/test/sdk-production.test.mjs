@@ -6,13 +6,15 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { DEFAULT_SCHEMA, Type, load } from "js-yaml";
 import { Context } from "@deepseek-ai/cordis";
 import { AgentRegistry } from "@deepseek-ai/dsh-agent";
-import { ToolRuntime, defineTool } from "@deepseek-ai/dsh-tools";
+import { ToolRuntime, defineTool, validateJsonSchemaValue } from "@deepseek-ai/dsh-tools";
 import { createScope, scopeTarget } from "@deepseek-ai/dsh-scope";
 import PtcWorkflowEngine from "@deepseek-ai/dsh-workflow-ptc";
 import NodePtcRuntime from "@deepseek-ai/dsh-ptc-runtime-node";
 import LocalSubprocessRuntime from "@deepseek-ai/dsh-subprocess-local";
 import LocalFileSystem from "@deepseek-ai/dsh-fs-local";
-import { registerAnalysisWorkflow } from "../../dsh-investment-tools/lib/analysis-workflow.js";
+import { registerAnalysisWorkflow, WORKFLOW_AGENT_SCHEMAS } from "../../dsh-investment-tools/lib/analysis-workflow.js";
+import { configureStrategySchemas } from "../../dsh-investment-tools/lib/strategy-entry.js";
+import { analystSchemas } from "../../dsh-investment-tools/lib/strategy-skill.js";
 
 // Exercise the released shared-evidence scripts and the migrated production
 // dedup override through real managed PTC processes, IPC, scope and tool hooks.
@@ -56,6 +58,31 @@ function output(schema, key = "", symbol = targets[0]) {
   if (schema.type === "string") return key === "symbol" ? symbol : "Synthetic offline fixture";
   return null;
 }
+
+test("DSH enforces the skill's score bounds and rejects a second action or sizing opinion", () => {
+  const base = analystSchemas(WORKFLOW_AGENT_SCHEMAS.baseResearch).fundamentals_analyst;
+  const row = { ...output(base), scores: { growth: 0, earnings_quality: 10, valuation: null } };
+  assert.deepEqual(validateJsonSchemaValue(base, row), []);
+  for (const growth of [-1, 11, 7.5, "7", false]) {
+    assert.ok(validateJsonSchemaValue(base, { ...row, scores: { ...row.scores, growth } }).length);
+  }
+  const contracts = structuredClone(WORKFLOW_AGENT_SCHEMAS);
+  configureStrategySchemas(contracts);
+  const ballot = { ...output(contracts.trader), intent: "probe" };
+  const managers = [contracts.portfolio, contracts.riskManager, contracts.finalDecision]
+    .map(s => s.properties.decisions.items);
+  for (const schema of [contracts.trader, ...managers]) {
+    assert.deepEqual(validateJsonSchemaValue(schema, ballot), []);
+    for (const extra of [{ action: "BUY" }, { strategy_effect: "neutral" }, { intent: "unknown" }]) {
+      assert.ok(validateJsonSchemaValue(schema, { ...ballot, ...extra }).length);
+    }
+  }
+  const sale = { ...ballot, intent: "sell", target_weight: .02 };
+  for (const schema of managers) assert.deepEqual(validateJsonSchemaValue(schema, sale), []);
+  for (const extra of [{ intent: "hold" }, { intent: "sell" }, { target_weight: .02 }]) {
+    assert.ok(validateJsonSchemaValue(contracts.trader, { ...ballot, ...extra }).length);
+  }
+});
 
 function durableRun() {
   const state = { cycle_id: "production-8", market: "us", status: "running", checkpoints: {}, output_language: "en", submit: false };
@@ -212,7 +239,7 @@ async function autonomous(task) {
   finally { for (const key of keys) if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key]; }
 }
 
-test("scheduled six-arm screen to paper command with four neutral WATCH opinions", {timeout:60000},()=>autonomous(async()=>{
+test("scheduled six-arm skill scores once and four neutral deferrals leave the paper sizing to quant", {timeout:60000},()=>autonomous(async()=>{
   const durable=durableRun(), symbol=targets[0];
   const plan={version:"six-us-v1",day:"2026-12-21",symbol,reference:100,stop:97,target:106,vol:.02,
     signals:[{arm:"E",strength:.8,branch:"industry_leader"}]};
@@ -248,18 +275,32 @@ test("scheduled six-arm screen to paper command with four neutral WATCH opinions
     return {status:"fixture",fills:[]};
   };
   durable.respond=(stage,raw,s,prompt)=>{
-    if (stage==="base_research") return {...raw,evidence:raw.evidence.map(e=>({...e,id:s+":"+raw.role+":1"}))};
-    if (!raw.decisions && !raw.action) return raw;
+    if (stage==="base_research") {
+      const scores={
+        fundamentals_analyst:{growth:8,earnings_quality:6,valuation:null},
+        technical_analyst:{trend:7,volume_price:4},
+        news_analyst:{events:null},
+        sentiment_analyst:{sentiment:2},
+      }[raw.role];
+      assert.deepEqual(Object.keys(raw.scores),Object.keys(scores));
+      assert.match(prompt,/逐项独立评分/);
+      assert.ok(prompt.includes(Object.keys(scores)[0]));
+      return {...raw,scores,evidence:raw.evidence.map(e=>({...e,id:s+":"+raw.role+":1"}))};
+    }
+    if (!raw.decisions && !raw.intent) return raw;
     assert.match(prompt,/industry_leader/);
-    assert.match(prompt,/strategy_effect/);
+    assert.match(prompt,/小心分析，大胆判断/);
+    assert.match(prompt,/probe/);
+    assert.match(prompt,/"overall_score":6.25/);
+    assert.doesNotMatch(prompt,/逐项独立评分/);
     const sample=raw.decisions?.[0] ?? raw;
-    assert.ok("watch_note" in sample && "entry_status" in sample);
-    for (const name of ["buy_veto","advisory_only","prerequisite"]) assert.ok(!(name in sample));
-    const vote={symbol,action:"WATCH",target_weight:0,confidence:.6,reason:"No change",
-      entry_status:"reserve",strategy_effect:"neutral",watch_note:"Prefer additional volume",
+    assert.ok("watch_note" in sample && "intent" in sample);
+    for (const name of ["action","entry_status","strategy_effect","buy_veto","advisory_only","prerequisite"]) assert.ok(!(name in sample));
+    const vote={symbol,intent:"reserve",target_weight:0,confidence:.6,reason:"No change",
+      watch_note:"Prefer additional volume",
       evidence_ids:[symbol+":technical_analyst:1"]};
     if (!raw.decisions) return vote;
-    const held={...vote,symbol:"KEPT",action:"HOLD",evidence_ids:[]};
+    const held={...vote,symbol:"KEPT",intent:"hold",evidence_ids:[]};
     if (stage==="portfolio_draft") return {...raw,decisions:[held,vote]};
     if (!prompt.includes("只补答以下缺项")) return {...raw,decisions:[held]};
     retries.push(stage);
@@ -277,6 +318,10 @@ test("scheduled six-arm screen to paper command with four neutral WATCH opinions
     assert.equal(result.warnings.filter(w=>w.includes("retried missing votes")).length,2);
     assert.equal(result.decisions[0].action,"BUY",JSON.stringify(result.decisions[0]));
     assert.deepEqual(result.decisions[0].strategy_entry.arms,["E"]);
+    assert.equal(result.decisions[0].buy_consensus.scorecard.overall_score,6.25);
+    assert.equal(result.decisions[0].buy_consensus.scorecard.coverage,4);
+    assert.equal(result.decisions[0].buy_consensus.intents.final,"reserve");
+    assert.match(result.decisions[0].reason,/all roles deferred/);
     assert.equal(durable.archives.final_decision.raw_final_votes[0].action,"WATCH");
   } finally {
     await runtime.dispose();

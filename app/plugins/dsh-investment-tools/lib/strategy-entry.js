@@ -6,20 +6,22 @@ const finite = Number.isFinite;
 const clamp = n=>Math.max(0, Math.min(1,n));
 const round = n=>Math.round(n*1e6)/1e6;
 
-export const strategyTask = `美股模拟账户。strategy_entry 是上一完整交易日数据生成的待验证假设。A 回撤修复、B 趋势、C 财报、D 估值、E 行业轮动、F 质量改善。程序计算价格、盈亏比、仓位并检查硬风控。
-对每只新候选独立核查已披露财报、事件、异常波动、时效和数据冲突。引用该股已有 evidence_ids，不得跨股借用或自创。reason 写明事实与判断。action 是独立意见，未持有时用 BUY 或 WATCH，target_weight 填 0 留给程序计算。
-entry_status 只选一个。support 表示支持入场。reserve 表示个人倾向观望但没有必须先解决的障碍，可选的后续观察点写入 watch_note。pending 表示有尚未满足的必要前提，在 reason 写清依据和解除条件。veto 表示明确反对，写清具体反证。区分偏好的更优价格与入场必要条件，不能将所有策略统一附加放量突破要求。
-strategy_effect 填 neutral（没有实质修正）、reduce（有事实支持的可控风险，缩小仓位）或 invalidate（假设失效，配合 veto）。不能把明确阻碍写成普通观望。原持仓单独复核，HOLD 配 reserve，只有当前明确建议减仓或清仓才用 SELL 配 support。`;
-
-// The cloned trader schema is also the item schema for the three managers.
-// A role supplies one disposition. Only the adapter derives the legacy veto.
-export function configureStrategySchema(schema) {
-  const fields = schema.properties;
-  const keep = [...schema.required, "entry_status", "future_event_date"];
-  schema.properties = Object.fromEntries(keep.map(key => [key, fields[key]]));
-  schema.properties.strategy_effect = {type:"string", enum:["neutral","reduce","invalidate"]};
-  schema.properties.watch_note = {type:"string"};
-  schema.required.push("strategy_effect", "entry_status");
+// Only the six-strategy model sees intent. One choice determines both the
+// legacy action and its size adjustment. No text parsing or inferred vetoes.
+export function configureStrategySchemas(schemas) {
+  const {symbol,confidence,reason,evidence_ids,target_weight} = schemas.trader.properties;
+  const entries = ["normal","probe","reserve","wait","veto"];
+  const ballot = {
+    type:"object", additionalProperties:false,
+    required:["symbol","intent","target_weight","confidence","reason","evidence_ids"],
+    properties:{symbol,intent:{type:"string",enum:[...entries,"hold","sell"]},target_weight,
+      confidence,reason,evidence_ids,watch_note:{type:"string"},future_event_date:{type:"string"}},
+  };
+  for (const manager of [schemas.portfolio,schemas.riskManager,schemas.finalDecision])
+    manager.properties.decisions.items = ballot;
+  // A trader only sees a new candidate. Only managers can size a sale.
+  schemas.trader = {...ballot,properties:{...ballot.properties,
+    intent:{type:"string",enum:entries},target_weight:{type:"number",enum:[0]}}};
 }
 
 // Serialized into the isolated workflow worker. Do not reference module scope.
@@ -31,6 +33,14 @@ export async function strategyAgent(ask, prompt, options, roster) {
   const candidates = single ? [label.split(":")[0]] : roster.candidates;
   const held = single ? [] : roster.held;
   const required = [...candidates, ...held];
+  const choices = {
+    normal:["BUY","support","neutral"], probe:["BUY","support","reduce"],
+    reserve:["WATCH","reserve","neutral"], wait:["WATCH","pending","neutral"],
+    veto:["WATCH","veto","invalidate"], hold:["HOLD","reserve","neutral"],
+    sell:["SELL","support","neutral"],
+  };
+  const validIntent = row => typeof row.intent==="string" && Object.hasOwn(choices,row.intent) &&
+    held.includes(row.symbol) === ["hold","sell"].includes(row.intent);
   const collect = async (symbols, retry) => {
     const rows = symbols.filter(s => candidates.includes(s));
     const positions = symbols.filter(s => held.includes(s));
@@ -42,6 +52,10 @@ export async function strategyAgent(ask, prompt, options, roster) {
     return ask(prompt + "\n" + instruction + " 新候选可引用的本股证据 ID " + JSON.stringify(ids), options);
   };
   const adapt = row => {
+    if (roster.useIntent) {
+      const [action,entry_status,strategy_effect] = choices[row.intent];
+      row = {...row,action,entry_status,strategy_effect,target_weight:action==="SELL" ? row.target_weight : 0};
+    }
     const blocked = !["support","reserve"].includes(row.entry_status) ||
       row.strategy_effect === "invalidate" || row.buy_veto === true || row.advisory_only === true ||
       row.forced_deployment === true || Boolean(row.prerequisite?.trim());
@@ -51,14 +65,18 @@ export async function strategyAgent(ask, prompt, options, roster) {
     return vote;
   };
   const first = await collect(required, false);
-  if (single) return first && adapt(first);
+  if (single) {
+    if (!first || first.symbol!==candidates[0] || (roster.useIntent && !validIntent(first))) return null;
+    return adapt(first);
+  }
   const accepted = new Map();
   const duplicates = [];
   const merge = (response, requested) => {
     for (const symbol of requested) {
       const rows = (response?.decisions ?? []).filter(r => r?.symbol === symbol);
       if (rows.length > 1) duplicates.push(symbol);
-      if (rows.length === 1 && (held.includes(symbol) ? ["HOLD","SELL"] : ["BUY","WATCH","SELL","HOLD"]).includes(rows[0].action))
+      if (rows.length === 1 && (roster.useIntent ? validIntent(rows[0]) :
+          (held.includes(symbol) ? ["HOLD","SELL"] : ["BUY","WATCH","SELL","HOLD"]).includes(rows[0].action)))
         accepted.set(symbol, adapt(rows[0]));
     }
   };
@@ -94,6 +112,8 @@ export function strategyDecision({stock, candidate, context, layers, policy, hel
   const roleNames = english ? roles : ["个股交易员","组合草案","风险复核","最终决策"];
   const review={source:SIX_US,profile:policy.profile, votes:null,
     actions:Object.fromEntries(roles.map((key,i)=>[key, views[i]?.action]))};
+  if (views.some(v=>v?.intent))
+    review.intents=Object.fromEntries(roles.map((key,i)=>[key,views[i]?.intent ?? null]));
   const watch=(code,why)=>({symbol, action:"WATCH", target_weight:0, confidence:0,
     reason:english ? "Strategy review: "+code+(review.blocked_by ? " ("+review.blocked_by+")" : "") : "策略复核观望。"+why, evidence_ids:meta.evidence_ids??[],
     strategy_entry:{...meta,blocker:code}, buy_consensus:{...review,first_blocker:code,blockers:[code]}});
@@ -132,6 +152,7 @@ export function strategyDecision({stock, candidate, context, layers, policy, hel
       !["support","reserve"].includes(v.entry_status) || v.buy_veto!==false))
     return watch("missing_assessment","缺少策略证据复核。");
   const reduced=views.some(v=>v.strategy_effect==="reduce");
+  const delegated=views.every(v=>v.intent==="reserve");
   meta.reduced=reduced;
   const ref=plan.reference;
   const breakout=signals.some(s=>s.branch==="breakout");
@@ -158,7 +179,8 @@ export function strategyDecision({stock, candidate, context, layers, policy, hel
   const row={symbol,action:"BUY",confidence,target_weight:weight,downside_stop:plan.stop,upside_target:plan.target,
     max_buy_price:math.fill_ceiling, evidence_ids:meta.evidence_ids,
     reason:(english?"Quant entry ":"量化入场 ")+arms.map(a=>english?a:a+names[a]).join("+")+
-      (reduced?(english?" · reduced":" · 证据降仓"):"")+" · "+plan.day,
+      (reduced?(english?" · half-size probe":" · 小仓试探（基准的 50%）"):
+        delegated?(english?" · all roles deferred":" · 四层均交由量化判断"):"")+" · "+plan.day,
     buy_consensus:{...review,first_blocker:null,blockers:[]}};
   const checked=entryReview(row,context,views[0],english,true,layers.slice(1));
   return {...checked,strategy_entry:{...meta,blocker:checked.buy_consensus.first_blocker}};

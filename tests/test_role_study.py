@@ -9,11 +9,27 @@ from zoneinfo import ZoneInfo
 
 from engine import analysis_runs, analysis_rounds, validation
 from engine.analysis_reports import ballot_section
+from engine.localization import language_scope
 from engine.research_evaluation import paired_books, outcome_summary, weekly_snapshot
 from engine.screening.comparison import new_plan, advance, compare_watches, comparison
 from engine.trading.protection import protection_gap
 
 NY = ZoneInfo("America/New_York")
+
+
+@pytest.mark.parametrize("language", ["zh", "en"])
+def test_strategy_report_separates_scores_intents_and_program_decision(language):
+    card = dict(scores=dict(growth=8, earnings_quality=6, valuation=None, trend=7, volume_price=4, events=None),
+                coverage=4, overall_score=6.25, stance="bullish", sentiment=0)
+    intents = dict(trader="probe", draft="normal", risk="wait", final="reserve")
+    row = dict(symbol="ABC", action="WATCH", target_weight=0,
+               buy_consensus=dict(scorecard=card, intents=intents, blockers=["contraindication"]))
+    with language_scope(language):
+        report = "\n".join(ballot_section({"decisions": [row]}))
+    assert "| ABC | 8 | 6 | — | 7 | 4 | — | 4/6 | 6.25 |" in report
+    assert ("偏多 | 0 |" if language == "zh" else "bullish | 0 |") in report
+    assert ("试探 / 正常买入 / 等待 / 交由量化" if language == "zh" else "probe / normal / wait / reserve") in report
+    assert "| WATCH | — |" in report
 
 
 def test_report_uses_computed_stop_scenario_only_at_matching_weight():

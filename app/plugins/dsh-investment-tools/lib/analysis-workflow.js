@@ -4,7 +4,8 @@ import { OPPORTUNITY_VERSION, opportunitySchemas, opportunityPacket, opportunity
 import { boundedScript, roleLimit, stageSample, researchSerial } from "./stock-serial.js";
 import { ROLE_TASKS, STUDY, studyInstructions, studyBallotInstructions, studySchemas, studyBallotIssues } from "./role-study.js";
 import { entryContext, entryReview, decisionDiagnostics, holdingContext, reviewHoldings } from "./round-review.js";
-import { SIX_US, configureStrategySchema, strategyAgent, strategyTask, strategyDecision, strategyScenarios } from "./strategy-entry.js";
+import { SIX_US, configureStrategySchemas, strategyAgent, strategyDecision, strategyScenarios } from "./strategy-entry.js";
+import { analystSchemas, strategyFacts, strategyScorecard, strategySkill } from "./strategy-skill.js";
 import {message,setInvocationLanguage} from "./copy.js";
 /** Fixed, DSH-native multi-role investment analysis workflow. */
 
@@ -1014,16 +1015,21 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
         const schemas = opportunity ? opportunitySchemas(WORKFLOW_AGENT_SCHEMAS,runState.research_policy.plan_revision>=4) : planStudy ? planSchemas(WORKFLOW_AGENT_SCHEMAS) : study ? studySchemas(WORKFLOW_AGENT_SCHEMAS) :
           liveReview ? structuredClone(WORKFLOW_AGENT_SCHEMAS) : WORKFLOW_AGENT_SCHEMAS;
         // The four ballots share one schema in the clone. Keep manual and study contracts unchanged.
-        if (liveReview) Object.assign(schemas.trader.properties,{
+        if (liveReview && !six) Object.assign(schemas.trader.properties,{
           prerequisite: {type:"string"},
           entry_status: {type:"string",enum:["support","reserve","pending","veto"]},
           future_event_date: {type:"string"}
         });
-        if (six) configureStrategySchema(schemas.trader);
+        const skill = six ? strategySkill() : null;
+        const scoredRoles = six ? analystSchemas(schemas.baseResearch) : undefined;
+        if (six) {
+          configureStrategySchemas(schemas);
+          for (const schema of Object.values(scoredRoles)) assertObjectJsonSchema(schema);
+        }
         if (study || liveReview || planStudy) for (const schema of Object.values(schemas)) assertObjectJsonSchema(schema);
         const cachedScripts = planStudy ? planScripts(cacheWorkflowScripts(schemas),schemas,opportunity?checkedPlans:null) :
           !study && !liveReview ? baselineScripts : researchBriefs ? briefWorkflowScripts(schemas)
-          : cacheWorkflowScripts(schemas, {singleBase:singleConversationBaseResearch});
+          : cacheWorkflowScripts(schemas, {singleBase:singleConversationBaseResearch,scoredRoles});
         const audit = checkpoints.screening?.result ?? screeningAudit ?? runState.screening?.audit;
         const scheduledReview = runState.scheduled_slot && normalizedMarket === "us" && audit?.selection_version === 4;
         if (six && (!scheduledReview || audit.strategy_screen?.version!==SIX_US ||
@@ -1035,7 +1041,8 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
         const positions = scheduledReview ? holdingContext(holdings, targets, audit) : [];
         const positionSymbols = positions.map(p => p.symbol);
         const holdingReview = positions.length ? {
-          instructions:"对下列原持仓逐只独立复核，逐股返回 HOLD 或 SELL。核查成本、现价和风险变化。仅在证据充分且有明确减仓理由时给出 SELL 与目标权重，报价缺失则 HOLD。禁止加仓、做空或编造事实。逐项比较持有、部分减仓、清仓。仅波动或集中度增加时优先比较部分减仓，说明保留仓位和再评估条件。清仓应说明持有逻辑破坏的可验证事实。SELL 的 target_weight 是剩余目标权重，0 表示清仓。未来催化填写 future_event_date（YYYY-MM-DD），与行情日冲突须先核实。",
+          instructions:six ? "原持仓逐股核对成本、现价和风险。报价缺失选 hold。比较持有、部分减仓与清仓，清仓须有持有逻辑破坏的可核实依据。未来催化填写 future_event_date（YYYY-MM-DD）。" :
+            "对下列原持仓逐只独立复核，逐股返回 HOLD 或 SELL。核查成本、现价和风险变化。仅在证据充分且有明确减仓理由时给出 SELL 与目标权重，报价缺失则 HOLD。禁止加仓、做空或编造事实。逐项比较持有、部分减仓、清仓。仅波动或集中度增加时优先比较部分减仓，说明保留仓位和再评估条件。清仓应说明持有逻辑破坏的可验证事实。SELL 的 target_weight 是剩余目标权重，0 表示清仓。未来催化填写 future_event_date（YYYY-MM-DD），与行情日冲突须先核实。",
           positions:independent ? positions.map(({previous,...current})=>current) : positions,
         } : undefined;
         const memory = independent ? [] : (previousPayload?.runs ?? []).filter((row) => !row.research_study && row.cycle_id !== cycleId).slice(0, Number(workflowConfig.memory_entries_per_role ?? 6)).map((row) => ({decisions:row.decisions??[],warnings:row.warnings??[],completed_at:row.completed_at}));
@@ -1087,7 +1094,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
                 [s,{...p,memory:[],holding:null,mandate:{}}]));
             }
             if (stage==="research_debate") {
-              args.research=args.research.map(observationFacts);
+              args.research=args.research.map(six ? strategyFacts : observationFacts);
               args.entries=Object.fromEntries(Object.entries(args.entries??{}).map(([s,e])=>[s,quoteFacts(e,args.marketFacts?.[s])]));
             }
           }
@@ -1118,6 +1125,12 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
                 tasks[id]+=" "+studyBallotInstructions(mandate.profile);
             }
             args.roleStudy={...args.roleStudy,...tasks};
+            if (skill) {
+              if (stage==="base_research") args.evidenceInstructions=skill.analysts;
+              else for (const role of ["bull","bear","research-manager","risk-aggressive","risk-neutral","risk-conservative"]) {
+                if (args.evidenceInstructions[role]) args.evidenceInstructions[role]+="\n"+skill.common;
+              }
+            }
           }
           if (scheduledReview && !readOnly) args.allowUnmappedRole = true;
           if (args.mandate && !holdingsOnly && !planStudy) {
@@ -1131,10 +1144,11 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
             args.voteInstructions=(args.voteInstructions??"")+ballotTask;
           }
           if (six && stage !== "base_research") {
-            args.voteInstructions = strategyTask;
+            args.voteInstructions = skill.decision;
             const individual = stage === "research_debate";
             const stocks = individual ? args.research : args.recommendations;
             args.strategyRoster = {
+              useIntent:true,
               candidates:stocks.map(stock => stock.symbol),
               held:individual ? [] : positionSymbols,
               ids:Object.fromEntries(stocks.map(stock => [stock.symbol, [...new Set(stock.analyses
@@ -1341,7 +1355,7 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
           };
         });
         const recommendations = [...actionable, ...observations];
-        const plans = six ? strategyScenarios(research,entries,observationFacts) :
+        const plans = six ? strategyScenarios(research,entries,strategyFacts) :
           planStudy ? complete.map(row=>blindInput(row,facts[row.symbol],
           debate.find(d=>d.symbol===row.symbol)?.plans ?? [],independent)) :
           independent ? priceScenarios(research,entries,proposals,facts) : recommendations;
@@ -1390,6 +1404,12 @@ export function registerAnalysisWorkflow(ctx, client, registerTool, { cacheOptim
         if (six) for (const row of observations) {
           const plan=audit.candidates.find(c=>c.symbol===row.symbol)?.strategy_entry;
           if (plan) row.strategy_entry={version:SIX_US,day:plan.day,arms:plan.signals.map(s=>s.arm),blocker:row.buy_consensus.first_blocker};
+        }
+        if (six) {
+          const cards = new Map(validation.coverage.map(stock=>[stock.symbol,strategyScorecard(stock)]));
+          for (const row of decisions) {
+            if (row.buy_consensus && cards.has(row.symbol)) row.buy_consensus.scorecard=cards.get(row.symbol);
+          }
         }
         const summary = six ? (english?"Paper strategy decisions: ":"模拟策略决策 ")+
           decisions.map(r=>r.symbol+" "+r.action).join(", ") : finalResult.summary;
