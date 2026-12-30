@@ -159,6 +159,7 @@ def build_orders(
     autonomous_config: Mapping[str, Any],
     trading_config: Mapping[str, Any],
     now: datetime,
+    portfolio_targets: bool = False,
 ) -> Dict[str, Any]:
     """Convert AI target weights into bounded paper orders.
 
@@ -235,6 +236,8 @@ def build_orders(
 
     for index, decision in enumerate(effective_decisions):
         forced = bool(decision.get("forced", False))
+        if portfolio_targets and decision.get("action") == "HOLD":
+            continue  # Not an order attempt, even when this cycle's order slots are full.
         if len(orders) >= order_limit and not forced:
             rejected.append({"decision": dict(decision), "reason": "已达到本轮或当日交易次数上限"})
             continue
@@ -265,7 +268,9 @@ def build_orders(
         current_shares = _quantity(holding)
         current_value = current_shares * price
         requested_target = float(decision.get("target_weight", 0))
-        target_weight = min(requested_target, max_position_weight)
+        # When a holding appreciated above the buy cap, never sell more than requested.
+        target_weight = (requested_target if portfolio_targets and action == "SELL"
+                         else min(requested_target, max_position_weight))
         target_value = target_weight * equity
         delta = target_value - current_value
         if action == "BUY" and delta <= 0:

@@ -234,6 +234,7 @@ def submit_decisions(
     idempotency_key: str = "",
     now: Optional[datetime] = None,
     progress_callback: Optional[Callable[[str], None]] = None,
+    agent_snapshot: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     from engine.investment.mandate import effective_configs, get_mandate
     from engine.portfolio import account as account_store
@@ -348,12 +349,19 @@ def submit_decisions(
         bound_run = analysis_runs.get(dedupe_key)
     except Exception:  # noqa: BLE001 - binding is an enhancement, not a hard dependency
         bound_run = None
+    from engine import portfolio_agent
+    agent = portfolio_agent.is_agent(bound_run)
+    if agent or agent_snapshot is not None or requested_by == portfolio_agent.VERSION:
+        if (not agent or market != "us" or agent_snapshot is None
+                or requested_by != portfolio_agent.VERSION or label != bound_run["label"]):
+            _release_claim(dedupe_key)
+            raise RuntimeError("组合 Agent 决策只允许在所属定时轮次内部提交")
     allowed = _allowed_symbols(market, holdings)
     if bound_run is not None:
         if bound_run.get("research_study"):
             _release_claim(dedupe_key)
             raise RuntimeError("只读对照研究禁止提交 / Study results cannot be submitted")
-        if bound_run.get("submit") and requested_by == "dsh-analysis-workflow":
+        if bound_run.get("submit") and (agent or requested_by == "dsh-analysis-workflow"):
             cfg.reload_if_changed()
             automatic = cfg.autonomous
             if (state.get("paused") or market not in cfg.enabled_markets or automatic.get("enabled") is not True or automatic.get("auto_execute") is not True
@@ -415,7 +423,14 @@ def submit_decisions(
     # generate protective exits. Never manufacture a closed-session fill.
     invalid_entries = {}
     strategy_arms = {}
-    if ((bound_run or {}).get("research_policy") or {}).get("entry_policy"):
+    if agent:
+        try:
+            portfolio_agent.verify_authorization(bound_run, agent_snapshot, decisions, account_data, mandate, current)
+        except Exception:
+            _release_claim(dedupe_key)
+            raise
+        invalid_entries = portfolio_agent.entry_blocks(agent_snapshot, decisions, prices)
+    elif ((bound_run or {}).get("research_policy") or {}).get("entry_policy"):
         from engine.strategy_lab.live import VERSION, check_buy
         for d in normalized_decisions:
             if d["action"] != "BUY":
@@ -464,18 +479,28 @@ def submit_decisions(
         autonomous_config=auto,
         trading_config=trading,
         now=exchange_time(market, current) if live else current,
+        **({"portfolio_targets": True} if agent else {}),
     )
 
     if not closed:
         for decision in blocked:
-            risk["rejected"].append({"decision": decision, "reason": market_data_errors.get(
+            risk["rejected"].append({"decision": decision, "symbol": decision["symbol"], "reason": market_data_errors.get(
                 decision["symbol"], invalid_entries.get(decision["symbol"], "持仓行情不全，暂不增加仓位"))})
+        if agent:
+            portfolio_agent.apply_exposure_limits(risk, agent_snapshot, prices, market_config)
+            for item in risk["rejected"]:
+                if "decision" in item:
+                    item.setdefault("symbol", item["decision"].get("symbol", ""))
     progress("模拟撮合…")
     for order in risk.get("orders", []):
         if order.get("side") == "BUY" and order.get("symbol") in strategy_arms:
             order["strategy_arms"] = strategy_arms[order["symbol"]]
     from engine.trading.broker import execute_orders
 
+    if agent:
+        # Refresh the binding after quote requests, including cancellation and profile changes.
+        portfolio_agent.verify_authorization(analysis_runs.get(dedupe_key), agent_snapshot,
+                                             decisions, account_data, get_mandate(), _now())
     execution = execute_orders(
         market,
         risk.get("orders", []),
@@ -511,6 +536,10 @@ def submit_decisions(
         "risk": risk,
         "execution": execution,
     }
+    if agent:
+        payload["research_policy"] = bound_run["research_policy"]
+        payload["agent_decisions"] = decisions
+        payload["research_as_of"] = agent_snapshot["as_of"]
     if (bound_run or {}).get("research_policy") and market == "us":
         # Reconstruct comparisons from this cycle's own constraints and quote timestamps.
         # No access to operational portfolio state is needed by the offline evaluator.
@@ -554,7 +583,8 @@ def submit_decisions(
         report_path = report_dir / f"{date}-{market}-{label}.md"
         title = f"{market.upper()} {label} 决策执行报告"
         _write_report(report_path, title, report_content + "\n\n" + _decision_section(report_shape), current, catch_up=False)
-        notification = _deliver_completed_report(report_path, title, report_content + "\n\n" + _decision_section(report_shape), market, label)
+        if not agent:  # Scheduler owns delivery and reflection for portfolio rounds.
+            notification = _deliver_completed_report(report_path, title, report_content + "\n\n" + _decision_section(report_shape), market, label)
     except Exception as exc:  # noqa: BLE001 - report/notify must not roll back fills
         logger.exception("[DECISIONS:%s] report/notification failed", market)
 
@@ -562,18 +592,19 @@ def submit_decisions(
     try:
         from engine.investment.reflection import InvestmentReflectionService
 
-        service = InvestmentReflectionService()
-        service.evaluate_pending(market)
-        reflection = service.reflect_cycle(
-            {
-                "status": "generated",
-                "market": market,
-                "report": str(report_path) if report_path else "",
-                "autonomous": report_shape,
-            },
-            mandate=mandate,
-            trigger="dsh-manual",
-        )
+        if not agent:
+            service = InvestmentReflectionService()
+            service.evaluate_pending(market)
+            reflection = service.reflect_cycle(
+                {
+                    "status": "generated",
+                    "market": market,
+                    "report": str(report_path) if report_path else "",
+                    "autonomous": report_shape,
+                },
+                mandate=mandate,
+                trigger="dsh-manual",
+            )
     except Exception as exc:  # noqa: BLE001
         logger.exception("[DECISIONS:%s] reflection failed", market)
         reflection = {"status": "error", "error": str(exc)}
@@ -624,7 +655,7 @@ def submit_decisions(
             analysis_runs.finish({
                 "cycle_id": dedupe_key,
                 "decisions": normalized_decisions,
-                "execution": execution,
+                "execution": dict(execution, rejected=rejected) if agent else execution,
                 "report": str(report_path) if report_path else None,
                 "audit_file": str(audit_path) if audit_path is not None else None,
             })

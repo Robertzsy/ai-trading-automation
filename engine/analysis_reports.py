@@ -561,7 +561,8 @@ def ballot_section(run):
         lines.extend(_study_section(run,english))
     if policy:
         preset, actual = policy["preset"], policy["limits"]
-        lines.extend([f"{_safe(policy['profile'])} · {_safe(policy['source'])} · {_safe(run.get('research_study') or policy['version'])}", "",
+        protocol = run.get("research_study") or policy.get("entry_policy") or policy["version"]
+        lines.extend([f"{_safe(policy['profile'])} · {_safe(policy['source'])} · {_safe(protocol)}", "",
                       "| Limit | Preset | Effective |" if english else "| 限制 | 预设 | 本轮生效 |", "|---|---:|---:|"])
         for k, name in (("max_order_value_pct", "单笔上限 %"), ("max_position_pct", "单股上限 %"),
                         ("max_total_position_pct", "总仓上限 %"), ("single_stock_max_pct", "市场单股上限 %"), ("min_confidence", "执行最低置信度"),

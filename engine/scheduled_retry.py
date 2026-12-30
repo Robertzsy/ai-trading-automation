@@ -117,7 +117,12 @@ def run_slot(market, kind, context, run_cycle):
                        symbols=[], submit=bool(cfg.autonomous.get("auto_execute")),
                        output_language=context["output_language"])
         from engine.research_trial import assign
-        trial = assign(market, kind, context, cfg.trading.get("mode", "paper"))
+        from engine.portfolio_agent import enabled
+        agent = enabled(market)
+        trial = None if agent else assign(market, kind, context, cfg.trading.get("mode", "paper"))
+        if agent:
+            payload["expected_agents"] = 1
+            payload["submit"] = kind == "intraday" and cfg.autonomous.get("auto_execute") is True
         if trial:
             payload["submit"] = False
             context = dict(context, close_trial=trial)

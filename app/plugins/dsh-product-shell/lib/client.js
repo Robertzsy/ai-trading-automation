@@ -26,7 +26,10 @@ function measuredStageFraction(row) {
 
 function researchStageRows(run) {
   const stages = run?.stages ?? {};
-  return [...(run?.symbols_source === "screening" || run?.stages?.screening ? ["screening"] : []), "data_preparation", ...RESEARCH_STAGE_KEYS].map(stage => {
+  const keys = run?.research_policy?.role_template === "portfolio-agent-v1"
+    ? ["screening", "final_decision"]
+    : [...(run?.symbols_source === "screening" || run?.stages?.screening ? ["screening"] : []), "data_preparation", ...RESEARCH_STAGE_KEYS];
+  return keys.map(stage => {
     const saved = stages[stage];
     const row = saved && typeof saved === 'object' ? { ...saved, stage, recorded: true } : { stage, status: 'pending', recorded: false };
     const tasks = Object.values(run?.agents ?? {}).filter(task => task && task.stage === stage);
@@ -2377,6 +2380,15 @@ const localized = Component => function Localized(props) { useProductLocale(); r
             const audit = run?.screening?.audit ?? run?.screening ?? run?.checkpoints?.screening?.result;
             if (!Array.isArray(audit?.candidates)) return null;
             const en = localeTag() === "en-US";
+            if (audit.source === "portfolio-agent-v1") {
+              const line = (title, values) => h("p", {className:"ia-an-note"}, title + "　" + (values?.join(" · ") || "—"));
+              return h("details", {className:"ia-an-panel"},
+                h("summary", null, en ? "Portfolio Agent screening" : "组合 Agent 选股结果"),
+                h("p", null, (en ? "Valid quotes " : "有效行情 ") + audit.prefetched_count + " / " + audit.discovered_count),
+                line(en ? "Companies queried" : "调研公司", audit.reviewed_symbols),
+                line(en ? "Existing holdings" : "当前持仓", audit.holding_symbols),
+                line(en ? "New candidates" : "新增候选", audit.selected_symbols));
+            }
             const labels = en ? ["Rank", "Security", "Quant", "Daily", "Final", "Change", "Research"] : ["排名", "标的", "量化分", "日报影响", "综合分", "排名变化", "进入研究"];
             return h("details", {className:"ia-an-panel"},
               h("summary",null,en ? "Screening results" : "选股结果"),

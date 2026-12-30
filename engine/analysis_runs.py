@@ -197,6 +197,9 @@ def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False,
                 # Analysis finished; only the submission step may advance it.
                 return copy.deepcopy(existing)
             if existing.get("status") == "failed" and retry_failed:
+                from engine.portfolio_agent import is_agent
+                if is_agent(existing) and not automatic_retry:
+                    raise ValueError("组合 Agent 定时轮次仅允许调度器在原时段内自动重试一次")
                 if automatic_retry:
                     # Commit the one-shot claim with failed -> running, before spawning.
                     existing["automatic_retry"] = {
@@ -311,7 +314,13 @@ def start_or_resume(payload: Mapping[str, Any], *, retry_failed: bool = False,
             run["research_policy"] = round_policy(market, cfg, selected)
             run["research_policy"]["role_template"] = run.get("research_study", "consensus-watch-v1")
             from engine.server_mode import is_server_mode
-            if (scheduled_slot and run["submit"] and run["label"] != "close" and not run.get("research_study")
+            from engine import portfolio_agent
+            if scheduled_slot and not run.get("research_study") and portfolio_agent.enabled(market):
+                run["research_policy"]["role_template"] = portfolio_agent.VERSION
+                run["research_policy"]["entry_policy"] = portfolio_agent.VERSION
+                if run["label"] == "close":
+                    run["submit"] = False
+            elif (scheduled_slot and run["submit"] and run["label"] != "close" and not run.get("research_study")
                     and is_server_mode() and cfg.trading.get("mode") == "paper"):
                 from engine.strategy_lab.live import VERSION
                 run["research_policy"]["entry_policy"] = VERSION
@@ -354,7 +363,13 @@ def set_selection(cycle_id: str, screening: Mapping[str, Any]) -> Dict[str, Any]
         if run.get("status") != "running":
             return copy.deepcopy(run)
         symbols = list(screening.get("research_symbols", screening.get("selected_symbols", [])))
-        if not symbols or len(symbols) > 8:
+        from engine.portfolio_agent import is_agent
+        if is_agent(run):
+            held = list(screening["holding_symbols"])
+            if not set(held).issubset(symbols) or len(set(symbols) - set(held)) > 8:
+                raise ValueError("Invalid portfolio agent selection")
+            run["holding_symbols"] = held
+        elif not symbols or len(symbols) > 8:
             raise ValueError("选股需要1—8只有效标的 / Screening must select 1–8 securities")
         run.update(symbols=symbols, screening=dict(screening), updated_at=_now())
         _write(path, run)

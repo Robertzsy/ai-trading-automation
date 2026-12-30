@@ -550,6 +550,13 @@ class DshBridgeRunner:
             return {"status": "skipped", "reason": "automatic_research_disabled"}
         label = str(context.get("label", "auto"))[:40]
         key = _cycle_id(market, context)
+        if market == "us" and is_server_mode() and context.get("trigger", "scheduled") == "scheduled":
+            from engine import analysis_runs, portfolio_agent
+            run = analysis_runs.get(key)
+            if portfolio_agent.is_agent(run):
+                return portfolio_agent.run_round(run, context, self.app_dir, self.timeout_seconds)
+            if portfolio_agent.enabled(market) and not context.get("catch_up") and not run:
+                raise RuntimeError("Portfolio Agent requires an admitted scheduled round")
         if context.get("retry_timeout") is not None:
             task = _analysis_task(market, context["retry_symbols"], symbols_source="screening",
                                   label=label, submit=context["retry_submit"], cycle_id=key)
@@ -626,6 +633,13 @@ def install_dsh_runner() -> bool:
         return False
     from engine.scheduler import set_cycle_runner
 
+    from engine import portfolio_agent
+    if portfolio_agent.enabled("us"):
+        worker = app_dir.parent / "scripts/linux/agent-review"
+        for name in ("scheduled.py", "collect.py", "measurements.py", "review.py", "research.mjs"):
+            if not (worker / name).is_file():
+                raise RuntimeError(f"Missing Portfolio Agent worker file {name}")
+        logger.info("[DSH-BRIDGE] scheduled US paper policy %s", portfolio_agent.VERSION)
     set_cycle_runner(DshBridgeRunner(app_dir=app_dir))
     logger.info("[DSH-BRIDGE] cycle runner installed from %s", app_dir)
     return True

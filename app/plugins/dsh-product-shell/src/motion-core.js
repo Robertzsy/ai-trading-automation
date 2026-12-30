@@ -17,7 +17,10 @@ export function measuredStageFraction(row) {
 
 export function researchStageRows(run) {
   const stages = run?.stages ?? {};
-  return [...(run?.symbols_source === "screening" || run?.stages?.screening ? ["screening"] : []), "data_preparation", ...RESEARCH_STAGE_KEYS].map(stage => {
+  const keys = run?.research_policy?.role_template === "portfolio-agent-v1"
+    ? ["screening", "final_decision"]
+    : [...(run?.symbols_source === "screening" || run?.stages?.screening ? ["screening"] : []), "data_preparation", ...RESEARCH_STAGE_KEYS];
+  return keys.map(stage => {
     const saved = stages[stage];
     const row = saved && typeof saved === 'object' ? { ...saved, stage, recorded: true } : { stage, status: 'pending', recorded: false };
     const tasks = Object.values(run?.agents ?? {}).filter(task => task && task.stage === stage);
